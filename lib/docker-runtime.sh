@@ -16,9 +16,9 @@
 #            whose target is one of the host-derived paths below are made
 #            read-only here: the Claude access token, the sanitized Codex
 #            login, the host's Claude config
-#            and the host's ~/.claude.json. The shared project memory
-#            (.../.claude/projects/<key>/memory) is read-write unless
-#            UTIL_SHARE_MEMORY=ro.
+#            and the host's ~/.claude.json. The shared project state
+#            (.../.claude/projects/<key>) is read-write; its memory
+#            subdirectory is read-only with UTIL_SHARE_MEMORY=ro.
 #
 # Written for bash 3.2.
 

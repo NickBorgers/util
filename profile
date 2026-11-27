@@ -433,21 +433,40 @@ function _devcontainer_util_mounts() {
 		_DC_MOUNTS+=(--mount "type=bind,source=$HOME/.claude/$rel,target=/host-claude-config/$rel")
 	done
 
-	# This project's memory. Knowledge a project depends on (how to read its logs,
-	# say) lives there, and a container that cannot see it cannot do the work.
-	# Read-write on purpose: it is plain markdown, and what the agent learns in the
-	# container should outlive it. Only this project's memory directory is shared,
-	# never the sessions beside it or the credentials. Opt out with
-	# UTIL_SHARE_MEMORY=none, or make it read-only with UTIL_SHARE_MEMORY=ro
-	# (applied in lib/docker-runtime.sh, like the other read-only mounts).
-	# Mounted at the path Claude looks in, not symlinked from a staging path: Claude
+	# This project's Claude state: its sessions and its memory. Both are mounted
+	# at the path Claude looks in, not symlinked from a staging path: Claude
 	# resolves links and then treats the target as outside its memory directory,
 	# so every read would need a permission prompt. Docker creates the missing
-	# parents as root; the bootstrap hands them back.
-	local key memdir
-	if [ "${UTIL_SHARE_MEMORY:-rw}" != none ] && key="$(_claude_project_key "$workspace")" \
-		&& memdir="$HOME/.claude/projects/$key/memory" && [ -d "$memdir" ]; then
-		_DC_MOUNTS+=(--mount "type=bind,source=$memdir,target=$home/.claude/projects/$key/memory")
+	# parents as root; the bootstrap hands them back. Only this project's
+	# directory is shared, never another project's or the credentials.
+	#
+	# Sessions: the whole ~/.claude/projects/<key>, read-write. Without it the
+	# transcripts live in the container's own filesystem, so dcr - which removes
+	# the container - throws away every session, and `claude --resume` on the
+	# host cannot see what ran in the container (nor the reverse). The cost: the
+	# container, which runs repo code, can write transcripts the host may later
+	# resume. Opt out with UTIL_SHARE_SESSIONS=none, which leaves only memory.
+	#
+	# Memory: knowledge a project depends on (how to read its logs, say) lives
+	# there, and a container that cannot see it cannot do the work. Read-write on
+	# purpose: it is plain markdown, and what the agent learns in the container
+	# should outlive it. Still mounted on its own, inside the sessions mount, so
+	# UTIL_SHARE_MEMORY=ro can make just it read-only (applied in
+	# lib/docker-runtime.sh, like the other read-only mounts). The memory lives
+	# inside the project directory, so UTIL_SHARE_MEMORY=none shares neither.
+	local key projdir memdir
+	if [ "${UTIL_SHARE_MEMORY:-rw}" != none ] && key="$(_claude_project_key "$workspace")"; then
+		projdir="$HOME/.claude/projects/$key"
+		memdir="$projdir/memory"
+		# Created here if Claude has not run in this project on the host yet:
+		# docker would otherwise create the bind source root-owned.
+		if [ "${UTIL_SHARE_SESSIONS:-rw}" != none ] \
+			&& { [ -d "$projdir" ] || { mkdir -p "$projdir" && chmod 700 "$projdir"; }; }; then
+			_DC_MOUNTS+=(--mount "type=bind,source=$projdir,target=$home/.claude/projects/$key")
+		fi
+		if [ -d "$memdir" ]; then
+			_DC_MOUNTS+=(--mount "type=bind,source=$memdir,target=$home/.claude/projects/$key/memory")
+		fi
 	fi
 
 	# This project's own Claude login. The container does its own /login, once per
@@ -526,11 +545,16 @@ function _devcontainer_util_bootstrap() {
 				ln -s "/host-claude-config/$rel" "$HOME/.claude/$rel"
 			done
 		fi
-		# The shared project memory is mounted into ~/.claude/projects/<key>/memory,
-		# so docker created those parents as root. Hand them back, non-recursively,
-		# or Claude cannot write its own session files beside the memory.
-		if [ -n "$2" ] && [ -d "$HOME/.claude/projects/$2/memory" ]; then
-			sudo chown "$(id -u):$(id -g)" "$HOME/.claude/projects" "$HOME/.claude/projects/$2" 2>/dev/null || true
+		# The shared project state is mounted into ~/.claude/projects/<key>, so
+		# docker created the parents as root. Hand them back, non-recursively, or
+		# Claude cannot write its own files there. <key> itself is chowned only
+		# when docker made it (memory shared, sessions not): when it is the host
+		# directory, chowning would retitle it on the host too.
+		if [ -n "$2" ] && [ -d "$HOME/.claude/projects/$2" ]; then
+			sudo chown "$(id -u):$(id -g)" "$HOME/.claude/projects" 2>/dev/null || true
+			if [ "$(stat -c %u "$HOME/.claude/projects/$2" 2>/dev/null)" = 0 ]; then
+				sudo chown "$(id -u):$(id -g)" "$HOME/.claude/projects/$2" 2>/dev/null || true
+			fi
 		fi
 		UTIL_SKIP_PACKAGES=1 /util/linux_install.sh && touch "$stamp"
 	' util-bootstrap "${UTIL_FORCE_BOOTSTRAP:-}" "$key"

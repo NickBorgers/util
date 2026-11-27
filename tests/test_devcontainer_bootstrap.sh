@@ -273,8 +273,12 @@ mkdir -p "$HOME/.claude/projects/$KEY/memory" "$HOME/.claude/projects/-other-pro
 echo note >"$HOME/.claude/projects/$KEY/memory/logs.md"
 run dcr "$SANDBOX/proj" >/dev/null
 check "mounts the project memory where Claude looks" "$(called "source=$HOME/.claude/projects/$KEY/memory,target=/home/vscode/.claude/projects/$KEY/memory")"
+check "mounts the project sessions where Claude looks" "$(arg "type=bind,source=$HOME/.claude/projects/$KEY,target=/home/vscode/.claude/projects/$KEY")"
+check "sessions mount comes before the memory mount nested in it" \
+    "$(eq "$(grep -nF "target=/home/vscode/.claude/projects/$KEY" "$CALLS" | head -1 | grep -c "/memory")" 0)"
 check "does not mount other projects" "$(not_called "-other-project")"
 check "bootstrap hands back the mount-created parents" "$(called 'sudo chown "$(id -u):$(id -g)" "$HOME/.claude/projects"')"
+check "bootstrap chowns the project dir only when docker made it" "$(called 'stat -c %u "$HOME/.claude/projects/$2"')"
 check "passes the project key to the bootstrap" "$(arg "$KEY")"
 teardown
 
@@ -288,12 +292,26 @@ UTIL_SHARE_MEMORY=none run dcr "$SANDBOX/proj" >/dev/null
 check "no memory mount" "$(not_called "target=/home/vscode/.claude/projects/")"
 teardown
 
-echo "== a project with no memory mounts nothing =="
+echo "== session sharing can be turned off, leaving memory =="
 setup
 seed_credentials
 mkdir -p "$SANDBOX/proj"
+KEY="$(printf '%s' "$(cd "$SANDBOX/proj" && pwd -P)" | sed 's/[^A-Za-z0-9]/-/g')"
+mkdir -p "$HOME/.claude/projects/$KEY/memory"
+UTIL_SHARE_SESSIONS=none run dcr "$SANDBOX/proj" >/dev/null
+check "still mounts the memory" "$(called "target=/home/vscode/.claude/projects/$KEY/memory")"
+check "no sessions mount" "$(eq "$(arg "type=bind,source=$HOME/.claude/projects/$KEY,target=/home/vscode/.claude/projects/$KEY")" 0)"
+teardown
+
+echo "== a project Claude has not run in still shares sessions, without memory =="
+setup
+seed_credentials
+mkdir -p "$SANDBOX/proj"
+KEY="$(printf '%s' "$(cd "$SANDBOX/proj" && pwd -P)" | sed 's/[^A-Za-z0-9]/-/g')"
 run dcr "$SANDBOX/proj" >/dev/null
-check "no memory mount" "$(not_called "target=/home/vscode/.claude/projects/")"
+check "creates the host project dir" "$(eq "$(stat -c %a "$HOME/.claude/projects/$KEY" 2>/dev/null)" 700)"
+check "mounts it" "$(arg "type=bind,source=$HOME/.claude/projects/$KEY,target=/home/vscode/.claude/projects/$KEY")"
+check "no memory mount" "$(not_called "/memory")"
 teardown
 
 echo "== dcs says so when the running container lacks a mount =="
@@ -319,7 +337,7 @@ check "does not name a mount it has" "$(not_called_out "$OUT" "created without: 
 check "says to run dcr" "$(contains "$OUT" "Run dcr to recreate it")"
 check "still brings the container up" "$(called "up")"
 : >"$CALLS"
-ALL="$(printf '%s ' /util /run/util/claude-oauth-token /run/util/codex-auth.json /host-claude.json /host-claude-login /host-codex-login /host-claude-config/CLAUDE.md /host-claude-config/agents /host-claude-config/skills/synced "/home/vscode/.claude/projects/$KEY/memory")"
+ALL="$(printf '%s ' /util /run/util/claude-oauth-token /run/util/codex-auth.json /host-claude.json /host-claude-login /host-codex-login /host-claude-config/CLAUDE.md /host-claude-config/agents /host-claude-config/skills/synced "/home/vscode/.claude/projects/$KEY" "/home/vscode/.claude/projects/$KEY/memory")"
 OUT="$(HAVE_MOUNTS="$ALL" run dcs "$SANDBOX/proj")"
 check "silent when nothing is missing" "$(not_called_out "$OUT" "created without")"
 teardown
