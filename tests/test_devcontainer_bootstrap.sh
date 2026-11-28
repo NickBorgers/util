@@ -254,7 +254,7 @@ link
 check "stub removed so /login starts clean" "$([ -e "$LOGIN/.credentials.json" ] && echo 0 || echo 1)"
 teardown
 
-echo "== the profile links the Codex login dir into ~/.codex =="
+echo "== legacy containers: the profile links the Codex login dir into ~/.codex =="
 setup
 CXL="$SANDBOX/cxlogin"; SEED="$SANDBOX/seed.json"; mkdir -p "$CXL"
 printf '%s' '{"auth_mode":"chatgpt","tokens":{"access_token":"a","refresh_token":""}}' >"$SEED"
@@ -269,6 +269,42 @@ cxlink
 check "a codex login written in the container is moved into the host dir" "$(eq "$(cat "$CXL/auth.json")" "$REAL")"
 cxlink
 check "a real login is never overwritten by the seed" "$(eq "$(cat "$CXL/auth.json")" "$REAL")"
+teardown
+
+echo "== each project gets its own writable Codex home =="
+setup
+KEY="$(source "$REPO_DIR/profile"; _claude_project_key /)"
+run dcr / >/dev/null
+# The whole ~/.codex, not a dir behind an auth.json link: a ChatGPT login saves
+# by renaming over auth.json, which would replace the link and strand the login
+# in the container. A rename inside a mounted directory reaches the host.
+check "mounts the per-project dir as ~/.codex" \
+    "$(called "type=bind,source=$HOME/.codex-devcontainer/$KEY,target=/home/vscode/.codex")"
+check "no longer mounts the login dir aside" "$(not_called "target=/host-codex-login")"
+check "creates it private on the host" "$(eq "$(stat -c %a "$HOME/.codex-devcontainer/$KEY")" 700)"
+: >"$CALLS"
+UTIL_CODEX_LOGIN=none run dcr / >/dev/null
+check "opt-out mounts nothing" "$(not_called "target=/home/vscode/.codex")"
+teardown
+
+echo "== the profile seeds a mounted Codex home until it has a real login =="
+setup
+MI="$SANDBOX/mountinfo"; SEED="$SANDBOX/seed.json"
+printf '%s' '{"auth_mode":"chatgpt","tokens":{"access_token":"a","refresh_token":""}}' >"$SEED"
+mcx() { ( export HOME; source "$REPO_DIR/profile"; sed "s#/proc/self/mountinfo#$MI#;s#/run/util/codex-auth.json#$SEED#" <<<"$(declare -f _link_codex_login)" > "$SANDBOX/fn"; . "$SANDBOX/fn"; _link_codex_login ); }
+mkdir -p "$HOME/.codex"; CXA="$HOME/.codex/auth.json"
+printf '1 2 0:1 / %s rw - ext4 /dev/x rw\n' "$HOME/.codex" >"$MI"
+mcx
+check "seeds from the sanitized host copy" "$(eq "$(cat "$CXA")" "$(cat "$SEED")")"
+check "as a file, not a link" "$([ -L "$CXA" ] && echo 0 || echo 1)"
+check "private" "$(eq "$(stat -c %a "$CXA")" 600)"
+ln -sfn /nonexistent/stale "$CXA"
+mcx
+check "replaces a stale link left from the old layout" "$([ -f "$CXA" ] && [ ! -L "$CXA" ] && echo 1 || echo 0)"
+REAL='{"auth_mode":"chatgpt","tokens":{"access_token":"b","refresh_token":"rt_real"}}'
+printf '%s' "$REAL" >"$CXA"
+mcx
+check "a real login is never overwritten by the seed" "$(eq "$(cat "$CXA")" "$REAL")"
 teardown
 
 echo "== host-authored Claude config is shared read-only, never the login =="
@@ -368,7 +404,7 @@ check "does not name a mount it has" "$(not_called_out "$OUT" "created without: 
 check "says to run dcr" "$(contains "$OUT" "Run dcr to recreate it")"
 check "still brings the container up" "$(called "up")"
 : >"$CALLS"
-ALL="$(printf '%s ' /util /run/util/claude-oauth-token /run/util/codex-auth.json /host-claude.json /home/vscode/.claude/.credentials.json /host-codex-login /host-claude-config/CLAUDE.md /host-claude-config/agents /host-claude-config/skills/synced "/home/vscode/.claude/projects/$KEY" "/home/vscode/.claude/projects/$KEY/memory")"
+ALL="$(printf '%s ' /util /run/util/claude-oauth-token /run/util/codex-auth.json /host-claude.json /home/vscode/.claude/.credentials.json /home/vscode/.codex /host-claude-config/CLAUDE.md /host-claude-config/agents /host-claude-config/skills/synced "/home/vscode/.claude/projects/$KEY" "/home/vscode/.claude/projects/$KEY/memory")"
 OUT="$(HAVE_MOUNTS="$ALL" run dcs "$SANDBOX/proj")"
 check "silent when nothing is missing" "$(not_called_out "$OUT" "created without")"
 teardown
@@ -508,6 +544,8 @@ check "skips the apt step inside a container" "$(called "UTIL_SKIP_PACKAGES=1")"
 check "stamps the container so it runs once" "$(called 'touch "$stamp"')"
 check "reclaims the mount-created config dirs" "$(called "sudo chown")"
 check "links the Codex login to the read-only copy" "$(called 'ln -sf /run/util/codex-auth.json "$HOME/.codex/auth.json"')"
+check "but never into a mounted Codex home" "$(called '! grep -qF " $HOME/.codex " /proc/self/mountinfo')"
+check "chowns ~/.codex only when docker made it" "$(called 'if [ "$(stat -c %u "$HOME/.codex" 2>/dev/null)" = 0 ]; then')"
 check "degrades if the mount is missing" "$(called "util is not mounted at /util")"
 check "says how to fix it" "$(called "Run dcr to recreate it")"
 teardown

@@ -507,16 +507,23 @@ function _devcontainer_util_mounts() {
 			&& _DC_MOUNTS+=(--mount "type=bind,source=$logincred,target=$home/.claude/.credentials.json")
 	fi
 
-	# This project's own Codex login, the same idea: the container runs `codex login`
+	# This project's own Codex home, the same idea: the container runs `codex login`
 	# once per project and refreshes its own token family, so it never rotates the
 	# host's. Kept per project on the host so it survives dcr. Until it holds a
 	# real login, the profile seeds it from the read-only sanitized host copy
 	# (_link_codex_login). Opt out with UTIL_CODEX_LOGIN=none.
+	#
+	# Mounted as the whole ~/.codex, not a dir behind an auth.json symlink: a
+	# ChatGPT login (and its refreshes) saves by renaming a temp file over
+	# auth.json, which replaced the link and kept the login in the container. A
+	# rename inside a bind-mounted directory lands on the host. Nothing else
+	# writes ~/.codex at bootstrap, so the cost is only that this project's Codex
+	# sessions and history persist too.
 	local cxkey cxdir
 	if [ "${UTIL_CODEX_LOGIN:-persist}" != none ] && cxkey="$(_claude_project_key "$workspace")"; then
 		cxdir="$HOME/.codex-devcontainer/$cxkey"
 		mkdir -p "$cxdir" && chmod 700 "$HOME/.codex-devcontainer" "$cxdir" \
-			&& _DC_MOUNTS+=(--mount "type=bind,source=$cxdir,target=/host-codex-login")
+			&& _DC_MOUNTS+=(--mount "type=bind,source=$cxdir,target=$home/.codex")
 	fi
 
 	# The token alone does not spare you a login: onboarding state lives in
@@ -552,11 +559,17 @@ function _devcontainer_util_bootstrap() {
 		# settings file into them. Non-recursive on purpose: the mounted files
 		# belong to the host, and chowning through a bind mount would retitle
 		# them there too.
-		sudo chown "$(id -u):$(id -g)" "$HOME/.claude" "$HOME/.codex" 2>/dev/null || true
+		sudo chown "$(id -u):$(id -g)" "$HOME/.claude" 2>/dev/null || true
+		# ~/.codex may itself be the per-project mount, so only when docker made it.
+		if [ "$(stat -c %u "$HOME/.codex" 2>/dev/null)" = 0 ]; then
+			sudo chown "$(id -u):$(id -g)" "$HOME/.codex" 2>/dev/null || true
+		fi
 		# Codex reads its login through a link to the read-only sanitized copy
 		# (empty refresh token), so it can use the access token but never rotate.
-		# With a per-project login mounted, the profile manages the link instead.
-		if [ -e /run/util/codex-auth.json ] && [ ! -d /host-codex-login ]; then
+		# With a per-project login mounted, the profile manages the login instead;
+		# linking there would replace the host copy of a real login with a link.
+		if [ -e /run/util/codex-auth.json ] && [ ! -d /host-codex-login ] \
+			&& ! grep -qF " $HOME/.codex " /proc/self/mountinfo 2>/dev/null; then
 			mkdir -p "$HOME/.codex"
 			ln -sf /run/util/codex-auth.json "$HOME/.codex/auth.json"
 		fi
@@ -720,13 +733,24 @@ function _link_claude_login() {
 }
 _link_claude_login
 
-# Codex counterpart of _link_claude_login: ~/.codex/auth.json lives in the
-# per-project login dir. A login with no refresh token and no API key (nothing
-# yet, or the sanitized host copy, which cannot rotate) is replaced from the
-# host copy on every shell, so a fresh host token flows in until the container
-# does its own `codex login`; after that the container's login is left alone.
+# Codex counterpart of _link_claude_login: ~/.codex is the per-project Codex home
+# dcs/dcr mounted. A login with no refresh token and no API key (nothing yet, or
+# the sanitized host copy, which cannot rotate) is replaced from the host copy on
+# every shell, so a fresh host token flows in until the container does its own
+# `codex login`; after that the container's login is left alone.
+#
+# Containers created before ~/.codex was mounted whole have the login dir at
+# /host-codex-login instead, linked from ~/.codex/auth.json; Codex replaces that
+# link when it saves, so the file is moved back here. Run dcr to leave that.
 function _link_codex_login() {
 	local dir=/host-codex-login auth="$HOME/.codex/auth.json" seed=/run/util/codex-auth.json
+	if grep -qF " $HOME/.codex " /proc/self/mountinfo 2>/dev/null; then
+		if [ -r "$seed" ] \
+			&& ! grep -Eq '"(refresh_token|OPENAI_API_KEY)" *: *"[^"]+"' "$auth" 2>/dev/null; then
+			rm -f "$auth" && cp -f "$seed" "$auth" && chmod 600 "$auth"
+		fi
+		return 0
+	fi
 	[ -d "$dir" ] || return 0
 	mkdir -p "$HOME/.codex" || return 0
 	if [ -f "$auth" ] && [ ! -L "$auth" ]; then
