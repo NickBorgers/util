@@ -488,13 +488,23 @@ function _devcontainer_util_mounts() {
 	# project: a separate login has its own refresh-token family, so the container
 	# refreshes it without disturbing the host's, and a full-scope login is what
 	# /remote-control needs. It lives here, per project on the host, so it survives
-	# dcr. The profile links ~/.claude/.credentials.json into it (_link_claude_login).
-	# Opt out with UTIL_CLAUDE_LOGIN=none.
-	local loginkey logindir
+	# dcr. Opt out with UTIL_CLAUDE_LOGIN=none.
+	#
+	# The file itself is mounted at ~/.claude/.credentials.json, not a directory
+	# with a symlink pointing into it. Claude saves credentials by writing a temp
+	# file and renaming it over the path, which replaces a symlink with a regular
+	# file in the container, so the login and every refresh after it never reach
+	# the host, and dcr throws them away. Renaming onto a bind-mounted file fails
+	# with EBUSY, and Claude falls back to writing it in place, which does reach
+	# the host. The file must exist first: docker would create a missing bind
+	# source as a directory. Empty means "no login": Claude reports not logged in.
+	local loginkey logindir logincred
 	if [ "${UTIL_CLAUDE_LOGIN:-persist}" != none ] && loginkey="$(_claude_project_key "$workspace")"; then
 		logindir="$HOME/.claude-devcontainer/$loginkey"
+		logincred="$logindir/.credentials.json"
 		mkdir -p "$logindir" && chmod 700 "$HOME/.claude-devcontainer" "$logindir" \
-			&& _DC_MOUNTS+=(--mount "type=bind,source=$logindir,target=/host-claude-login")
+			&& { [ -f "$logincred" ] || ( umask 077; : >"$logincred" ); } \
+			&& _DC_MOUNTS+=(--mount "type=bind,source=$logincred,target=$home/.claude/.credentials.json")
 	fi
 
 	# This project's own Codex login, the same idea: the container runs `codex login`
@@ -673,13 +683,28 @@ function publish_report() {
 alias claude-yolo='claude --dangerously-skip-permissions'
 alias codex-yolo='codex --dangerously-bypass-approvals-and-sandbox'
 
-# Inside a devcontainer, point Claude's credentials at the per-project login dir
-# dcs/dcr mounted (see _devcontainer_util_mounts). Runs in every shell, not just
-# the bootstrap: if Claude replaces the symlink with a regular file, the file is
-# moved into the mount and the link restored, so the newest refresh token is
-# never left only in the container.
+# Inside a devcontainer, look after the per-project Claude login dcs/dcr mounted
+# (see _devcontainer_util_mounts). Runs in every shell, not just the bootstrap.
+#
+# Current containers have the login file bind-mounted at ~/.claude/.credentials.json,
+# so Claude's own writes reach the host and there is nothing to link. The one job
+# left is clearing a stub with empty tokens (left by a failed refresh), so /login
+# starts clean and the exported-token fallback below can apply. It is truncated,
+# not removed: a bind-mounted file cannot be unlinked.
+#
+# Containers created before that mount have the login dir at /host-claude-login
+# instead, linked from ~/.claude. Claude replaces that link with a regular file
+# when it saves, so the file is moved into the mount and the link restored here.
+# That only happens when a shell starts, so run dcr to move such a container to
+# the file mount.
 function _link_claude_login() {
 	local dir=/host-claude-login cred="$HOME/.claude/.credentials.json"
+	if grep -qF " $cred " /proc/self/mountinfo 2>/dev/null; then
+		if [ -s "$cred" ] && ! grep -Eq '"refreshToken" *: *"[^"]+"' "$cred" 2>/dev/null; then
+			: >"$cred"
+		fi
+		return 0
+	fi
 	[ -d "$dir" ] || return 0
 	mkdir -p "$HOME/.claude" || return 0
 	if [ -f "$cred" ] && [ ! -L "$cred" ]; then
