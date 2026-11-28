@@ -1,326 +1,145 @@
 #!/bin/bash
-# Shared helper for the standalone adversarial review skills.
+# Symlinks this repo's Claude Code skills into ~/.claude/skills/ (or the
+# CLAUDE_CONFIG_DIR override), and removes the Codex MCP setup that older
+# versions of the installers created.
 #
-# Sourced by linux_install.sh and mac_install.sh. Kept in its own file so the
-# state-dependent logic can be exercised with a stubbed `claude`, a stubbed
-# `curl`, and a temporary HOME - see tests/test_claude_skills.sh.
+# Sourced by linux_install.sh and mac_install.sh. Same idea as
+# lib/claude-output-styles.sh: the repo copy is the single source of truth, so
+# nothing is downloaded or checksummed.
 #
-# Written for bash 3.2 so it works with the /bin/bash that ships on macOS:
-# no associative arrays, no empty-array expansion under `set -u`.
+# Written for bash 3.2 so it works with the /bin/bash that ships on macOS.
 
-SKILLS_BASE_URL="${SKILLS_BASE_URL:-https://raw.githubusercontent.com/wi-adam/agent-skills/main/plugins/claude/epic-workflow-tkt/skills}"
-ADVERSARIAL_SKILLS="${ADVERSARIAL_SKILLS:-adversarial-code-review adversarial-design-review}"
+# The Claude Code config folder, honoring the CLI's CLAUDE_CONFIG_DIR override.
+_claude_dir() { echo "${CLAUDE_CONFIG_DIR:-$HOME/.claude}"; }
 
-# Manifest written into every skill directory this installer creates. Each line
-# is "<checksum>  <path relative to the skill directory>". Deletion is driven by
-# this manifest rather than by mere presence of the file: a directory being
-# installer-created does not make everything inside it ours to delete, since the
-# user may have edited or added files afterwards.
-SKILL_MARKER=".installed-by-util-installer"
+# Skills that older installers downloaded from a third-party repo. They need
+# the removed Codex MCP server, and codex-review replaces them. A folder with
+# one of these names is moved only if its SKILL.md runs `codex mcp-server`, so
+# an unrelated skill the user wrote under the same name is left alone.
+LEGACY_SKILLS="adversarial-code-review adversarial-design-review"
+LEGACY_MARKER="codex mcp-server"
 
-# Echoes "sha256:<digest>", or returns 1 if no SHA tooling is available. The
-# algorithm is recorded alongside the digest so a manifest written on one machine
-# is never silently compared against a different algorithm later. There is no
-# weaker fallback on purpose: a checksum authorizes deletion, and cksum is not
-# collision-resistant enough for that.
-_file_checksum() {
-    local out digest
-
-    if command -v sha256sum &>/dev/null; then
-        out="$(sha256sum "$1")" || return 1
-    elif command -v shasum &>/dev/null; then
-        out="$(shasum -a 256 "$1")" || return 1
-    else
-        return 1
+# Moves $1 into skills.bak/ beside the skills folder and echoes where it went.
+# Backups go outside skills/: Claude Code loads every folder in there that has
+# a SKILL.md, so a backup left beside the skills would still load. Never
+# overwrites an earlier backup: a name that is taken gets a timestamp suffix.
+_backup_skill() {
+    local backup_dir target
+    backup_dir="$(_claude_dir)/skills.bak"
+    target="$backup_dir/$(basename "$1")"
+    mkdir -p "$backup_dir"
+    if [ -e "$target" ] || [ -L "$target" ]; then
+        target="$target.$(date +%Y%m%d%H%M%S).$$"
     fi
-
-    # Validate rather than trust: a tool that failed while still exiting 0, or
-    # printed something unexpected, must not yield a manifest entry that can
-    # never match - such an entry would strand the file forever.
-    digest="${out%% *}"
-    [ "${#digest}" -eq 64 ] || return 1
-    case "$digest" in *[!0-9a-f]*) return 1 ;; esac
-
-    echo "sha256:$digest"
+    mv "$1" "$target" && echo "$target"
 }
 
-# Every entry in a skill directory except the top-level manifest, one relative
-# path per line. Deliberately not limited to regular files: symlinks, empty
-# subdirectories and other entries are user content too, and must be able to
-# block deletion rather than be silently stepped over.
-_dir_entries() {
-    (cd "$1" && find . -mindepth 1 ! -path "./$SKILL_MARKER" | sed 's|^\./||' | LC_ALL=C sort)
-}
+# Symlinks every skill directory in $1 (the repo's claude-skills directory)
+# into the Claude config folder's skills/, and moves the legacy skills out of
+# the way. Safe to re-run: a correct symlink is left alone. Anything else at a
+# destination is backed up with _backup_skill first, never deleted.
+install_claude_skills() {
+    local src_dir="$1" dest_dir src dest name moved
+    dest_dir="$(_claude_dir)/skills"
 
-# Echoes the checksum the manifest recorded for a relative path, or returns 1.
-_manifest_checksum_for() {
-    local line
-    while IFS= read -r line; do
-        [ -n "$line" ] || continue
-        if [ "${line#*  }" = "$2" ]; then
-            echo "${line%%  *}"
-            return 0
-        fi
-    done <"$1/$SKILL_MARKER"
-    return 1
-}
+    [ -d "$src_dir" ] || return 0
+    mkdir -p "$dest_dir"
 
-# Echoes exactly one of: provided | absent | unknown | no-claude
-#
-# `unknown` is deliberately distinct from `absent`. A failed enumeration (auth
-# expired, CLI too old, transient error) must not be read as "no plugin", or the
-# installer re-downloads standalone copies and recreates the duplication this
-# logic exists to prevent.
-detect_epic_workflow_plugin() {
-    if ! command -v claude &>/dev/null; then
-        echo "no-claude"
-        return 0
-    fi
+    for src in "$src_dir"/*/; do
+        [ -f "$src/SKILL.md" ] || continue
+        src="${src%/}"
+        name="$(basename "$src")"
+        dest="$dest_dir/$name"
 
-    local output status=0
-    output="$(claude plugin list 2>/dev/null)" || status=$?
-    if [ "$status" -ne 0 ]; then
-        echo "unknown"
-        return 0
-    fi
-
-    if grep -Eq 'epic-workflow-(github|tkt)@wi-adam-skills' <<<"$output"; then
-        echo "provided"
-    else
-        echo "absent"
-    fi
-}
-
-# Delete only the manifest files that still match the checksum recorded at
-# install time, then the manifest itself. Returns 0 if the directory came out
-# empty and was removed, 1 if user files remained and it was preserved.
-_remove_manifest_files() {
-    local dir="$1" line sum rel actual all_removed=1
-
-    while IFS= read -r line; do
-        [ -n "$line" ] || continue
-        sum="${line%%  *}"
-        rel="${line#*  }"
-        [ -e "$dir/$rel" ] || continue
-
-        # Only ever delete a plain regular file whose digest still matches, and
-        # only when the manifest recorded an algorithm we can still compute.
-        if [ -L "$dir/$rel" ] || [ ! -f "$dir/$rel" ]; then
-            all_removed=0
+        if [ -L "$dest" ] && [ "$(readlink "$dest")" = "$src" ]; then
+            echo "  $name already linked."
             continue
         fi
-        case "$sum" in
-            sha256:*) ;;
-            *) all_removed=0; continue ;;
-        esac
-
-        actual="$(_file_checksum "$dir/$rel")" || actual=""
-        if [ -n "$actual" ] && [ "$actual" = "$sum" ]; then
-            rm -f "$dir/$rel"
-        else
-            all_removed=0
-        fi
-    done <"$dir/$SKILL_MARKER"
-
-    if [ "$all_removed" -eq 1 ]; then
-        rm -f "$dir/$SKILL_MARKER"
-        # rmdir, never rm -rf: anything that appeared meanwhile blocks removal
-        # instead of being destroyed.
-        rmdir "$dir" 2>/dev/null && return 0
-    fi
-    return 1
-}
-
-# A copy from an installer version that predates the manifest. Treat it as ours
-# to delete only if it is exactly one pristine SKILL.md matching what upstream
-# serves today. Anything else - extra files, local edits, an older upstream
-# revision, or no network to check against - is preserved.
-_legacy_copy_is_pristine() {
-    local dir="$1" skill="$2" tmp status=0
-
-    # Exactly one entry, and it must be a real file rather than a symlink.
-    [ "$(_dir_entries "$dir")" = "SKILL.md" ] || return 1
-    [ -f "$dir/SKILL.md" ] && [ ! -L "$dir/SKILL.md" ] || return 1
-
-    tmp="$(mktemp)"
-    if curl -fsSL "$SKILLS_BASE_URL/$skill/SKILL.md" -o "$tmp"; then
-        cmp -s "$tmp" "$dir/SKILL.md" || status=1
-    else
-        status=1
-    fi
-    rm -f "$tmp"
-    return $status
-}
-
-# Clean up standalone copies now that a plugin provides the same skills.
-remove_managed_skill_copies() {
-    local skill dir kept=""
-
-    for skill in $ADVERSARIAL_SKILLS; do
-        dir="$HOME/.claude/skills/$skill"
-        [ -e "$dir" ] || [ -L "$dir" ] || continue
-
-        # A symlinked skill directory would make every check below apply to the
-        # link while the deletions land on someone else's files. Never follow it.
-        if [ -L "$dir" ] || [ ! -d "$dir" ]; then
-            kept="$kept$dir"$'\n'
-            continue
-        fi
-
-        if [ -f "$dir/$SKILL_MARKER" ] && [ ! -L "$dir/$SKILL_MARKER" ]; then
-            if _remove_manifest_files "$dir"; then
-                echo "  Removed duplicate standalone $skill (plugin now provides it)."
-            else
-                echo "  Removed this installer's files from $skill, kept your additions."
-                kept="$kept$dir"$'\n'
-            fi
-        # Legacy cleanup applies only to directories with no manifest at all.
-        # A manifest that exists but is not a plain file (a symlink, a
-        # directory) is a signal something unexpected is going on - preserve.
-        elif [ ! -e "$dir/$SKILL_MARKER" ] && [ ! -L "$dir/$SKILL_MARKER" ] &&
-            _legacy_copy_is_pristine "$dir" "$skill"; then
-            # rm the verified file then rmdir, so anything created between the
-            # check and here survives instead of being swept up by rm -rf.
-            rm -f "$dir/SKILL.md"
-            if rmdir "$dir" 2>/dev/null; then
-                echo "  Removed duplicate standalone $skill left by an older installer."
-            else
-                echo "  Removed the stale $skill SKILL.md, kept the rest of $dir."
-                kept="$kept$dir"$'\n'
-            fi
-        else
-            kept="$kept$dir"$'\n'
-        fi
-    done
-
-    if [ -n "$kept" ]; then
-        echo "  WARNING: these standalone skills duplicate the plugin but hold files this installer did not write:"
-        printf '%s' "$kept" | while IFS= read -r dir; do
-            [ -n "$dir" ] && echo "    $dir"
-        done
-        echo "  They were left in place in case you customized them. To remove:"
-        printf '%s' "$kept" | while IFS= read -r dir; do
-            [ -n "$dir" ] && echo "    rm -rf \"$dir\""
-        done
-    fi
-}
-
-# Download to a temp file first, so a failed download never leaves an empty,
-# manifest-less directory behind that a later run would read as user content.
-# Echoes why a skill directory must not be written to, or nothing if it is safe.
-#
-# Never overwrite, and never claim ownership of, anything we did not create -
-# doing so would authorize a later run to delete user files. A symlinked
-# directory or manifest counts as not ours. The -L arms matter for dangling
-# symlinks, which fail -e.
-_install_block_reason() {
-    local dir="$1" recorded actual
-
-    if [ -L "$dir" ]; then
-        echo "$dir is a symlink"
-        return 0
-    fi
-    if [ -e "$dir" ]; then
-        if [ ! -d "$dir" ] || [ ! -f "$dir/$SKILL_MARKER" ] || [ -L "$dir/$SKILL_MARKER" ]; then
-            echo "$dir already exists and was not created by this installer"
-            return 0
-        fi
-    fi
-
-    # A manifest says we wrote the file, not that the user left it alone.
-    # Refresh only when it is still a plain file matching what we recorded.
-    if [ -e "$dir/SKILL.md" ] || [ -L "$dir/SKILL.md" ]; then
-        recorded=""
-        actual=""
-        if [ -f "$dir/SKILL.md" ] && [ ! -L "$dir/SKILL.md" ]; then
-            recorded="$(_manifest_checksum_for "$dir" "SKILL.md")" || recorded=""
-            [ -n "$recorded" ] && { actual="$(_file_checksum "$dir/SKILL.md")" || actual=""; }
-        fi
-        if [ -z "$recorded" ] || [ -z "$actual" ] || [ "$recorded" != "$actual" ]; then
-            echo "$dir/SKILL.md has local changes"
-            return 0
-        fi
-    fi
-}
-
-install_standalone_skills() {
-    local skill dir tmp manifest_tmp sum reason
-
-    for skill in $ADVERSARIAL_SKILLS; do
-        dir="$HOME/.claude/skills/$skill"
-
-        reason="$(_install_block_reason "$dir")"
-        if [ -n "$reason" ]; then
-            echo "  Skipping $skill: $reason."
-            continue
-        fi
-
-        tmp="$(mktemp)"
-        if ! curl -fsSL "$SKILLS_BASE_URL/$skill/SKILL.md" -o "$tmp"; then
-            rm -f "$tmp"
-            echo "  WARNING: failed to download $skill"
-            continue
-        fi
-
-        # Hash before installing. A file we cannot checksum could never be
-        # verified for cleanup later, so decline to write it at all.
-        sum="$(_file_checksum "$tmp")" || sum=""
-        if [ -z "$sum" ]; then
-            rm -f "$tmp"
-            echo "  WARNING: no working sha256 tool - skipping $skill rather than installing an unverifiable copy."
-            continue
-        fi
-
-        # The checks above predate the download. Repeat them, since the whole
-        # transfer is a window in which the destination can change underneath us.
-        reason="$(_install_block_reason "$dir")"
-        if [ -n "$reason" ]; then
-            rm -f "$tmp"
-            echo "  Skipping $skill: $reason."
-            continue
-        fi
-
-        # Plain mkdir, not mkdir -p: it fails if anything appeared at the path
-        # while we were downloading, rather than adopting it.
-        if [ ! -d "$dir" ]; then
-            mkdir -p "$(dirname "$dir")"
-            if ! mkdir "$dir" 2>/dev/null; then
-                rm -f "$tmp"
-                echo "  Skipping $skill: $dir appeared while downloading."
+        if [ -e "$dest" ] || [ -L "$dest" ]; then
+            if ! moved="$(_backup_skill "$dest")"; then
+                echo "  WARNING: could not back up $dest; $name not linked."
                 continue
             fi
+            echo "  Backed up existing $name to $moved."
         fi
+        ln -s "$src" "$dest"
+        echo "  Linked $name."
+    done
 
-        mv "$tmp" "$dir/SKILL.md"
-        # Write the manifest via a temp file so the redirection cannot follow a
-        # symlink out of the skill directory.
-        manifest_tmp="$(mktemp)"
-        printf '%s  %s\n' "$sum" "SKILL.md" >"$manifest_tmp"
-        mv "$manifest_tmp" "$dir/$SKILL_MARKER"
-        echo "  $skill installed."
+    for name in $LEGACY_SKILLS; do
+        dest="$dest_dir/$name"
+        grep -qF "$LEGACY_MARKER" "$dest/SKILL.md" 2>/dev/null || continue
+        if moved="$(_backup_skill "$dest")"; then
+            echo "  Removed obsolete $name skill (codex-review replaces it); backup at $moved."
+        else
+            echo "  WARNING: could not move obsolete $dest. Delete it: rm -rf \"$dest\""
+        fi
     done
 }
 
-install_adversarial_skills() {
-    local state
-    state="$(detect_epic_workflow_plugin)"
+# Removes the Codex MCP server registrations that older installers created,
+# and their "mcp__codex" permission. Codex no longer has an `mcp-server`
+# subcommand, so those registrations fail to connect in every session.
+#
+# Only a registration that runs `codex mcp-server` is removed: a "codex" entry
+# that runs anything else is the user's own and is left alone. Old installers
+# also used local scope, which ties an entry to the folder they ran from, so
+# every project folder in the config is checked, not just the current one.
+#
+# The permission is dropped only in a run that removed a legacy registration,
+# and only if no "codex" registration remains in the config. A custom server
+# can also live in a project's .mcp.json, which this does not read, so on an
+# already-clean machine the permission is left alone: a stale allow rule is
+# harmless, a missing one is not.
+remove_codex_mcp() {
+    # The same files the claude CLI uses, including its CLAUDE_CONFIG_DIR override.
+    local config="${CLAUDE_CONFIG_DIR:-$HOME}/.claude.json"
+    local settings="${CLAUDE_CONFIG_DIR:-$HOME/.claude}/settings.json"
+    local legacy='(.command == "codex") and (((.args // [])[0]) == "mcp-server")'
+    local proj tmp removed=0
 
-    case "$state" in
-        provided)
-            echo "  Adversarial review skills already provided by an epic-workflow plugin; skipping standalone copies."
-            remove_managed_skill_copies
-            ;;
-        unknown)
-            echo "  WARNING: 'claude plugin list' failed, so plugin state is unknown."
-            echo "  Leaving standalone skills untouched rather than risking duplicates."
-            echo "  Re-run this installer once 'claude plugin list' works."
-            ;;
-        no-claude)
-            echo "  NOTE: claude CLI not found - installing standalone copies for later."
-            install_standalone_skills
-            ;;
-        absent)
-            install_standalone_skills
-            ;;
-    esac
+    command -v claude &>/dev/null || return 0
+    [ -f "$config" ] || return 0
+    if ! command -v jq &>/dev/null; then
+        echo "  NOTE: jq not available; cannot check for the obsolete Codex MCP server."
+        echo "    If 'claude mcp list' shows codex running 'codex mcp-server', run:"
+        echo "    claude mcp remove -s user codex"
+        return 0
+    fi
+
+    if jq -e ".mcpServers.codex // {} | $legacy" "$config" >/dev/null 2>&1; then
+        if claude mcp remove -s user codex >/dev/null 2>&1; then
+            echo "  Removed the obsolete Codex MCP server (user scope)."
+            removed=1
+        else
+            echo "  WARNING: could not remove the Codex MCP server. Run: claude mcp remove -s user codex"
+        fi
+    fi
+
+    while IFS= read -r proj; do
+        if [ -d "$proj" ] && (cd "$proj" && claude mcp remove -s local codex >/dev/null 2>&1); then
+            echo "  Removed the obsolete Codex MCP server from $proj."
+            removed=1
+        else
+            echo "  WARNING: could not remove the obsolete Codex MCP server from $proj."
+            echo "    Run there: claude mcp remove -s local codex"
+        fi
+    done < <(jq -r ".projects // {} | to_entries[] | select(.value.mcpServers.codex // {} | $legacy) | .key" \
+        "$config" 2>/dev/null)
+
+    [ "$removed" = 1 ] && [ -f "$settings" ] || return 0
+    jq -e '(.permissions.allow // []) | index("mcp__codex")' "$settings" >/dev/null 2>&1 || return 0
+    if jq -e '.mcpServers.codex != null or ([(.projects // {})[] | .mcpServers.codex] | any(. != null))' \
+        "$config" >/dev/null 2>&1; then
+        return 0  # a custom "codex" registration still uses the permission
+    fi
+
+    tmp="$(mktemp)"
+    if jq '.permissions.allow -= ["mcp__codex"]' "$settings" >"$tmp" 2>/dev/null; then
+        mv "$tmp" "$settings"
+        echo "  Removed mcp__codex from $settings."
+    else
+        rm -f "$tmp"
+        echo "  WARNING: could not update $settings (invalid JSON?). Remove mcp__codex by hand."
+    fi
 }

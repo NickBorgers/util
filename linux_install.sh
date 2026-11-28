@@ -169,59 +169,12 @@ if command -v claude &>/dev/null; then
     else
         echo "  NOTE: caveman statusline script not found; badge not configured."
     fi
-
-    if command -v codex &>/dev/null; then
-        # Re-add so overrides apply on re-runs. approval_policy=never stops
-        # Codex from surfacing interactive approval modals — the prompts that
-        # lock up mosh + tmux sessions.
-        #
-        # Deliberately do NOT pin sandbox_mode here. It belongs to the user's
-        # ~/.codex/config.toml: a flag on this line silently overrides it, which
-        # breaks hosts where Codex's sandbox cannot start (e.g. a bundled bwrap
-        # blocked by apparmor_restrict_unprivileged_userns) and leaves every
-        # command Codex runs failing.
-        #
-        # -s user, not `claude mcp add`'s default `local` scope: local writes the
-        # server under projects/<cwd> in ~/.claude.json, so Codex existed only in
-        # the directory this installer happened to run from and every other repo
-        # reported it unregistered. The local remove clears that stale entry.
-        claude mcp remove -s local codex >/dev/null 2>&1 || true
-        claude mcp remove -s user codex >/dev/null 2>&1 || true
-        # Not silenced: a failed add used to still print "added", so a broken
-        # /adversarial-code-review looked like a clean install.
-        if claude mcp add -s user codex -- codex mcp-server \
-            -c approval_policy="never"; then
-            echo "Codex MCP server added (user scope, non-interactive approvals)."
-        else
-            echo "  WARNING: could not register the Codex MCP server."
-            echo "    Retry manually: claude mcp add -s user codex -- codex mcp-server -c approval_policy=never"
-        fi
-        # Belt-and-suspenders: pre-authorize the codex MCP tool in Claude Code so
-        # it doesn't prompt when permission checks are active (non-skip runs).
-        SETTINGS="$HOME/.claude/settings.json"
-        mkdir -p "$HOME/.claude"
-        [ -f "$SETTINGS" ] || echo '{}' > "$SETTINGS"
-        TMP="$(mktemp)"
-        if jq '.permissions.allow = ((.permissions.allow // []) + ["mcp__codex"] | unique)' "$SETTINGS" > "$TMP" 2>/dev/null; then
-            mv "$TMP" "$SETTINGS"
-            echo "  Pre-authorized mcp__codex in $SETTINGS."
-        else
-            rm -f "$TMP"
-            echo "  WARNING: could not update $SETTINGS (invalid JSON or jq missing)."
-        fi
-    else
-        echo "NOTE: codex CLI not found — skipping MCP server setup."
-        echo "  Install Codex and run:"
-        echo "    claude mcp add -s user codex -- codex mcp-server -c approval_policy=never"
-    fi
 else
     echo "WARNING: claude CLI not found — skipping plugin installs."
     echo "  Install Claude Code and run:"
     echo "    claude plugin marketplace add NickBorgers/caveman"
     echo "    claude plugin install caveman; claude plugin update caveman"
     echo "    claude plugin install playground@claude-plugins-official; claude plugin update playground@claude-plugins-official"
-    echo "  If Codex is installed, also run:"
-    echo "    claude mcp add -s user codex -- codex mcp-server -c approval_policy=never"
 fi
 
 # 9. Install Claude Code skills
@@ -229,7 +182,8 @@ echo ""
 echo "Installing Claude Code skills..."
 # shellcheck source=lib/claude-skills.sh
 source "$SCRIPT_DIR/lib/claude-skills.sh"
-install_adversarial_skills
+install_claude_skills "$SCRIPT_DIR/claude-skills"
+remove_codex_mcp
 
 # 10. Summary
 echo ""

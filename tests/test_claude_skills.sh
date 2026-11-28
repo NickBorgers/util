@@ -1,8 +1,8 @@
 #!/bin/bash
 # Tests for lib/claude-skills.sh.
 #
-# Each case runs the helper against a throwaway HOME with stubbed `claude` and
-# `curl` on PATH, so nothing touches the real ~/.claude or the network.
+# Runs the helpers against a throwaway HOME, a throwaway skills directory and a
+# stubbed `claude`, so nothing touches the real ~/.claude.
 #
 # Run: ./tests/test_claude_skills.sh   (or: make test)
 
@@ -11,125 +11,45 @@ set -uo pipefail
 TESTS_DIR="$(cd "$(dirname "$0")" && pwd)"
 REPO_DIR="$(cd "$TESTS_DIR/.." && pwd)"
 
-# Exported shell functions outrank executables on PATH, so a `claude` or `curl`
-# function inherited from the caller's profile would defeat the stubs - and a
-# `curl` function could reach the real network. Drop them before anything runs.
-unset -f claude curl mktemp cmp find ln 2>/dev/null || true
-unset CURL_SHOULD_FAIL SKILLS_BASE_URL ADVERSARIAL_SKILLS 2>/dev/null || true
-
 PASS=0
 FAIL=0
 SANDBOX=""
 
-# Hide the real `claude` from PATH, so the "claude CLI not installed" case
-# actually sees it missing on a machine where it is installed. Every case then
-# gets its plugin state solely from the stub.
-# shellcheck source=tests/shim_path.sh
-source "$TESTS_DIR/shim_path.sh"
-REAL_PATH="$(shim_path claude)"
-STUB_BODY="stub skill body"
-
-# Sandbox: temp HOME + temp bin dir prepended to PATH, torn down after each case.
 setup() {
     SANDBOX="$(mktemp -d)"
     export HOME="$SANDBOX/home"
-    export PATH="$SANDBOX/bin:$REAL_PATH"
-    mkdir -p "$HOME/.claude/skills" "$SANDBOX/bin"
-
-    # Stub curl: ignores the URL, writes a fixed body to the -o target.
-    # CURL_RACE makes it mutate the destination mid-"download", standing in for
-    # another process touching the skill directory while the transfer runs.
-    cat >"$SANDBOX/bin/curl" <<STUB
+    mkdir -p "$HOME" "$SANDBOX/src/one" "$SANDBOX/bin"
+    echo "skill one" >"$SANDBOX/src/one/SKILL.md"
+    # Stub claude: logs "<cwd>: <args>" and applies `mcp remove` to the fake
+    # ~/.claude.json the way the real CLI does.
+    cat >"$SANDBOX/bin/claude" <<'STUB'
 #!/bin/bash
-if [ "\${CURL_SHOULD_FAIL:-0}" = "1" ]; then exit 22; fi
-out=""
-url=""
-while [ \$# -gt 0 ]; do
-    case "\$1" in
-        -o) out="\$2"; shift 2 ;;
-        http*) url="\$1"; shift ;;
-        *) shift ;;
-    esac
-done
-[ -n "\$out" ] || exit 2
-if [ -n "\${CURL_RACE:-}" ] && [ -n "\$url" ]; then
-    skill="\$(basename "\$(dirname "\$url")")"
-    raced="\$HOME/.claude/skills/\$skill"
-    mkdir -p "\$raced"
-    echo "content from another process" > "\$raced/SKILL.md"
-fi
-echo "$STUB_BODY" > "\$out"
+echo "$PWD: $*" >>"$HOME/../claude.log"
+cfg="${CLAUDE_CONFIG_DIR:-$HOME}/.claude.json"
+case "$*" in
+    "mcp remove -s user codex") f='del(.mcpServers.codex)' ;;
+    "mcp remove -s local codex") f='del(.projects[$p].mcpServers.codex)' ;;
+    *) exit 0 ;;
+esac
+jq --arg p "$PWD" "$f" "$cfg" >"$cfg.tmp" && mv "$cfg.tmp" "$cfg"
 STUB
-    chmod +x "$SANDBOX/bin/curl"
+    chmod +x "$SANDBOX/bin/claude"
 }
 
 teardown() {
     [ -n "$SANDBOX" ] && rm -rf "$SANDBOX"
     SANDBOX=""
 }
-trap 'teardown; rm -rf "$REAL_PATH"' EXIT
+trap teardown EXIT
 
-# stub_claude <mode>: present | missing-plugin | broken | absent
-stub_claude() {
-    case "$1" in
-        absent) return 0 ;;  # no stub written, so `command -v claude` fails
-        present)
-            cat >"$SANDBOX/bin/claude" <<'STUB'
-#!/bin/bash
-echo "caveman@caveman"
-echo "epic-workflow-github@wi-adam-skills"
-STUB
-            ;;
-        missing-plugin)
-            cat >"$SANDBOX/bin/claude" <<'STUB'
-#!/bin/bash
-echo "caveman@caveman"
-STUB
-            ;;
-        broken)
-            cat >"$SANDBOX/bin/claude" <<'STUB'
-#!/bin/bash
-echo "error: not authenticated" >&2
-exit 1
-STUB
-            ;;
-    esac
-    chmod +x "$SANDBOX/bin/claude"
-}
-
-checksum_of() (
-    source "$REPO_DIR/lib/claude-skills.sh"
-    _file_checksum "$1"
-)
-
-skill_dir() { echo "$HOME/.claude/skills/$1"; }
-
-# A copy this installer version wrote: content plus a matching manifest.
-seed_managed_copy() {
-    local dir
-    dir="$(skill_dir "$1")"
-    mkdir -p "$dir"
-    echo "${2:-$STUB_BODY}" >"$dir/SKILL.md"
-    printf '%s  %s\n' "$(checksum_of "$dir/SKILL.md")" "SKILL.md" \
-        >"$dir/.installed-by-util-installer"
-}
-
-# A copy from an installer version predating the manifest: SKILL.md only.
-seed_legacy_copy() {
-    local dir
-    dir="$(skill_dir "$1")"
-    mkdir -p "$dir"
-    echo "${2:-$STUB_BODY}" >"$dir/SKILL.md"
-}
-
-run_helper() {
-    # Subshell so `source` cannot leak state between cases.
+run() {
     (
         set -euo pipefail
-        ADVERSARIAL_SKILLS="adversarial-code-review adversarial-design-review"
-        export ADVERSARIAL_SKILLS
+        PATH="$SANDBOX/bin:$PATH"
+        unset CLAUDE_CONFIG_DIR
+        if [ -n "${TEST_CONFIG_DIR:-}" ]; then export CLAUDE_CONFIG_DIR="$TEST_CONFIG_DIR"; fi
         source "$REPO_DIR/lib/claude-skills.sh"
-        install_adversarial_skills
+        "$@"
     ) 2>&1
 }
 
@@ -137,224 +57,160 @@ ok() { PASS=$((PASS + 1)); echo "  ok - $1"; }
 no() { FAIL=$((FAIL + 1)); echo "  FAIL - $1"; }
 check() { if [ "$2" = "1" ]; then ok "$1"; else no "$1"; fi; }
 
-exists() { [ -e "$1" ] && echo 1 || echo 0; }
-missing() { [ -e "$1" ] && echo 0 || echo 1; }
 contains() { grep -qF -- "$2" <<<"$1" && echo 1 || echo 0; }
+lacks() { grep -qF -- "$2" <<<"$1" && echo 0 || echo 1; }
+eq() { [ "$1" = "$2" ] && echo 1 || echo 0; }
+is_symlink_to() { [ -L "$1" ] && [ "$(readlink "$1")" = "$2" ] && echo 1 || echo 0; }
 
-echo "== plugin present, copy written by this installer =="
+
+echo "== a fresh install links each skill directory =="
 setup
-stub_claude present
-seed_managed_copy adversarial-code-review
-OUT="$(run_helper)"
-check "removes the duplicate" "$(missing "$(skill_dir adversarial-code-review)")"
-check "says it removed it" "$(contains "$OUT" "Removed duplicate standalone adversarial-code-review")"
+mkdir -p "$SANDBOX/src/not-a-skill"
+OUT="$(run install_claude_skills "$SANDBOX/src")"
+check "one is linked" "$(is_symlink_to "$HOME/.claude/skills/one" "$SANDBOX/src/one")"
+check "a dir without SKILL.md is ignored" "$( [ -e "$HOME/.claude/skills/not-a-skill" ] && echo 0 || echo 1)"
+check "says so" "$(contains "$OUT" "Linked one")"
 teardown
 
-echo "== plugin present, legacy copy from an older installer (no manifest) =="
+echo "== re-running is a no-op =="
 setup
-stub_claude present
-seed_legacy_copy adversarial-code-review
-OUT="$(run_helper)"
-check "removes the legacy duplicate" "$(missing "$(skill_dir adversarial-code-review)")"
-check "says it was left by an older installer" "$(contains "$OUT" "left by an older installer")"
+run install_claude_skills "$SANDBOX/src" >/dev/null
+OUT="$(run install_claude_skills "$SANDBOX/src")"
+check "still linked" "$(is_symlink_to "$HOME/.claude/skills/one" "$SANDBOX/src/one")"
+check "reports already linked" "$(contains "$OUT" "one already linked")"
 teardown
 
-echo "== plugin present, legacy copy the user edited =="
+echo "== an existing directory is backed up outside the skills folder =="
 setup
-stub_claude present
-seed_legacy_copy adversarial-code-review "my own notes"
-OUT="$(run_helper)"
-check "keeps the edited copy" "$(exists "$(skill_dir adversarial-code-review)/SKILL.md")"
-check "warns about it" "$(contains "$OUT" "did not write")"
-check "prints a cleanup command" "$(contains "$OUT" "rm -rf")"
+mkdir -p "$HOME/.claude/skills/one"
+echo "user copy" >"$HOME/.claude/skills/one/SKILL.md"
+OUT="$(run install_claude_skills "$SANDBOX/src")"
+check "repo copy is linked" "$(is_symlink_to "$HOME/.claude/skills/one" "$SANDBOX/src/one")"
+check "user copy survives in skills.bak" "$(eq "$(cat "$HOME/.claude/skills.bak/one/SKILL.md")" "user copy")"
+check "no backup left in the skills folder" "$( [ -e "$HOME/.claude/skills/one.bak" ] && echo 0 || echo 1)"
 teardown
 
-echo "== plugin present, legacy copy but download unavailable =="
+echo "== an earlier backup is never overwritten =="
 setup
-stub_claude present
-seed_legacy_copy adversarial-code-review
-export CURL_SHOULD_FAIL=1
-OUT="$(run_helper)"
-unset CURL_SHOULD_FAIL
-check "keeps it when it cannot be verified" "$(exists "$(skill_dir adversarial-code-review)/SKILL.md")"
-check "warns rather than guessing" "$(contains "$OUT" "did not write")"
+mkdir -p "$HOME/.claude/skills/one" "$HOME/.claude/skills.bak/one"
+echo "older backup" >"$HOME/.claude/skills.bak/one/SKILL.md"
+echo "user copy" >"$HOME/.claude/skills/one/SKILL.md"
+OUT="$(run install_claude_skills "$SANDBOX/src")"
+check "repo copy is linked" "$(is_symlink_to "$HOME/.claude/skills/one" "$SANDBOX/src/one")"
+check "older backup is untouched" "$(eq "$(cat "$HOME/.claude/skills.bak/one/SKILL.md")" "older backup")"
+check "new backup gets its own name" "$(eq "$(cat "$HOME"/.claude/skills.bak/one.*/SKILL.md)" "user copy")"
 teardown
 
-echo "== plugin present, managed copy the user then edited =="
+echo "== legacy adversarial skills are moved out of the skills folder =="
 setup
-stub_claude present
-seed_managed_copy adversarial-code-review
-echo "user edit" >>"$(skill_dir adversarial-code-review)/SKILL.md"
-OUT="$(run_helper)"
-check "does not delete the edited file" "$(exists "$(skill_dir adversarial-code-review)/SKILL.md")"
-check "warns about it" "$(contains "$OUT" "did not write")"
-teardown
-
-echo "== plugin present, managed copy with an extra user file =="
-setup
-stub_claude present
-seed_managed_copy adversarial-code-review
-echo "notes" >"$(skill_dir adversarial-code-review)/NOTES.md"
-OUT="$(run_helper)"
-check "keeps the user's extra file" "$(exists "$(skill_dir adversarial-code-review)/NOTES.md")"
-check "removes its own SKILL.md" "$(missing "$(skill_dir adversarial-code-review)/SKILL.md")"
-check "reports what it kept" "$(contains "$OUT" "kept your additions")"
-teardown
-
-echo "== plugin present, no standalone copies =="
-setup
-stub_claude present
-OUT="$(run_helper)"
-check "installs nothing" "$(missing "$(skill_dir adversarial-code-review)")"
-check "reports the skip" "$(contains "$OUT" "already provided by an epic-workflow plugin")"
-teardown
-
-echo "== plugin absent =="
-setup
-stub_claude missing-plugin
-OUT="$(run_helper)"
-check "installs code review skill" "$(exists "$(skill_dir adversarial-code-review)/SKILL.md")"
-check "installs design review skill" "$(exists "$(skill_dir adversarial-design-review)/SKILL.md")"
-check "records a manifest" "$(exists "$(skill_dir adversarial-code-review)/.installed-by-util-installer")"
-teardown
-
-echo "== plugin absent, user already has their own copy =="
-setup
-stub_claude missing-plugin
-seed_legacy_copy adversarial-code-review "my own notes"
-OUT="$(run_helper)"
-check "does not overwrite it" "$(contains "$(cat "$(skill_dir adversarial-code-review)/SKILL.md")" "my own notes")"
-check "does not claim ownership of it" "$(missing "$(skill_dir adversarial-code-review)/.installed-by-util-installer")"
-check "says it skipped" "$(contains "$OUT" "was not created by this installer")"
-teardown
-
-echo "== plugin absent, managed copy the user edited (ADV-007) =="
-setup
-stub_claude missing-plugin
-seed_managed_copy adversarial-code-review
-echo "my own additions" >>"$(skill_dir adversarial-code-review)/SKILL.md"
-OUT="$(run_helper)"
-check "does not overwrite the edit" "$(contains "$(cat "$(skill_dir adversarial-code-review)/SKILL.md")" "my own additions")"
-check "says it skipped" "$(contains "$OUT" "has local changes")"
-teardown
-
-echo "== plugin present, managed copy with an empty subdirectory (ADV-008) =="
-setup
-stub_claude present
-seed_managed_copy adversarial-code-review
-mkdir -p "$(skill_dir adversarial-code-review)/my-notes"
-OUT="$(run_helper)"
-check "keeps the empty subdirectory" "$(exists "$(skill_dir adversarial-code-review)/my-notes")"
-check "still removes its own SKILL.md" "$(missing "$(skill_dir adversarial-code-review)/SKILL.md")"
-teardown
-
-echo "== plugin present, legacy copy that is a symlink (ADV-008) =="
-setup
-stub_claude present
-mkdir -p "$(skill_dir adversarial-code-review)" "$SANDBOX/elsewhere"
-echo "$STUB_BODY" >"$SANDBOX/elsewhere/SKILL.md"
-ln -s "$SANDBOX/elsewhere/SKILL.md" "$(skill_dir adversarial-code-review)/SKILL.md"
-OUT="$(run_helper)"
-check "does not follow the symlink" "$(exists "$SANDBOX/elsewhere/SKILL.md")"
-check "keeps the link" "$(exists "$(skill_dir adversarial-code-review)/SKILL.md")"
-check "warns about it" "$(contains "$OUT" "did not write")"
-teardown
-
-echo "== plugin present, manifest from an unknown checksum algorithm (ADV-010) =="
-setup
-stub_claude present
-seed_managed_copy adversarial-code-review
-printf 'cksum:12345  %s\n' "SKILL.md" >"$(skill_dir adversarial-code-review)/.installed-by-util-installer"
-OUT="$(run_helper)"
-check "will not delete on an unrecognized algorithm" "$(exists "$(skill_dir adversarial-code-review)/SKILL.md")"
-check "warns about it" "$(contains "$OUT" "did not write")"
-teardown
-
-echo "== plugin present, skill directory is a symlink (ADV-011) =="
-setup
-stub_claude present
-mkdir -p "$SANDBOX/elsewhere"
-echo "$STUB_BODY" >"$SANDBOX/elsewhere/SKILL.md"
-ln -s "$SANDBOX/elsewhere" "$(skill_dir adversarial-code-review)"
-OUT="$(run_helper)"
-check "does not delete through the link" "$(exists "$SANDBOX/elsewhere/SKILL.md")"
-check "keeps the link" "$(exists "$(skill_dir adversarial-code-review)")"
-check "warns about it" "$(contains "$OUT" "did not write")"
-teardown
-
-echo "== plugin present, manifest is a symlink (ADV-011) =="
-setup
-stub_claude present
-seed_managed_copy adversarial-code-review
-mkdir -p "$SANDBOX/elsewhere"
-mv "$(skill_dir adversarial-code-review)/.installed-by-util-installer" "$SANDBOX/elsewhere/manifest"
-ln -s "$SANDBOX/elsewhere/manifest" "$(skill_dir adversarial-code-review)/.installed-by-util-installer"
-OUT="$(run_helper)"
-check "does not trust a symlinked manifest" "$(exists "$(skill_dir adversarial-code-review)/SKILL.md")"
-check "warns about it" "$(contains "$OUT" "did not write")"
-teardown
-
-echo "== plugin absent, dangling SKILL.md symlink (ADV-011) =="
-setup
-stub_claude missing-plugin
-seed_managed_copy adversarial-code-review
-rm "$(skill_dir adversarial-code-review)/SKILL.md"
-ln -s "$SANDBOX/gone" "$(skill_dir adversarial-code-review)/SKILL.md"
-OUT="$(run_helper)"
-check "does not replace the dangling link" "$(missing "$SANDBOX/gone")"
-check "says it skipped" "$(contains "$OUT" "has local changes")"
-teardown
-
-echo "== plugin absent, sha256 tooling broken (ADV-012) =="
-setup
-stub_claude missing-plugin
-for t in sha256sum shasum; do
-    printf '#!/bin/bash\nexit 1\n' >"$SANDBOX/bin/$t"
-    chmod +x "$SANDBOX/bin/$t"
+for n in adversarial-code-review adversarial-design-review; do
+    mkdir -p "$HOME/.claude/skills/$n"
+    printf 'edited %s\nclaude mcp add codex -- codex mcp-server\n' "$n" >"$HOME/.claude/skills/$n/SKILL.md"
 done
-OUT="$(run_helper)"
-check "installs nothing unverifiable" "$(missing "$(skill_dir adversarial-code-review)/SKILL.md")"
-check "warns about the missing tool" "$(contains "$OUT" "no working sha256 tool")"
+OUT="$(run install_claude_skills "$SANDBOX/src")"
+check "code review skill is gone" "$( [ -e "$HOME/.claude/skills/adversarial-code-review" ] && echo 0 || echo 1)"
+check "design review skill is gone" "$( [ -e "$HOME/.claude/skills/adversarial-design-review" ] && echo 0 || echo 1)"
+check "content kept in skills.bak" "$(contains "$(cat "$HOME/.claude/skills.bak/adversarial-code-review/SKILL.md")" "edited adversarial-code-review")"
+check "says so" "$(contains "$OUT" "Removed obsolete adversarial-code-review")"
+OUT="$(run install_claude_skills "$SANDBOX/src")"
+check "re-run says nothing about them" "$(lacks "$OUT" "adversarial")"
 teardown
 
-echo "== plugin absent, directory appears mid-download (ADV-013) =="
+echo "== a user's own skill with a legacy name is left alone =="
 setup
-stub_claude missing-plugin
-export CURL_RACE=1
-OUT="$(run_helper)"
-unset CURL_RACE
-check "does not overwrite what appeared" "$(contains "$(cat "$(skill_dir adversarial-code-review)/SKILL.md")" "content from another process")"
-check "does not claim ownership of it" "$(missing "$(skill_dir adversarial-code-review)/.installed-by-util-installer")"
-check "says it skipped" "$(contains "$OUT" "Skipping adversarial-code-review")"
+mkdir -p "$HOME/.claude/skills/adversarial-code-review"
+echo "my own review skill" >"$HOME/.claude/skills/adversarial-code-review/SKILL.md"
+OUT="$(run install_claude_skills "$SANDBOX/src")"
+check "it stays loaded" "$(eq "$(cat "$HOME/.claude/skills/adversarial-code-review/SKILL.md")" "my own review skill")"
+check "nothing said about it" "$(lacks "$OUT" "adversarial")"
 teardown
 
-echo "== plugin enumeration fails =="
+echo "== skills go to CLAUDE_CONFIG_DIR when it is set =="
 setup
-stub_claude broken
-seed_legacy_copy adversarial-code-review
-OUT="$(run_helper)"
-check "does not download duplicates" "$(missing "$(skill_dir adversarial-design-review)")"
-check "leaves existing skills alone" "$(exists "$(skill_dir adversarial-code-review)/SKILL.md")"
-check "warns instead of guessing" "$(contains "$OUT" "'claude plugin list' failed")"
+OUT="$(TEST_CONFIG_DIR="$SANDBOX/altconfig" run install_claude_skills "$SANDBOX/src")"
+check "linked under the override" "$(is_symlink_to "$SANDBOX/altconfig/skills/one" "$SANDBOX/src/one")"
+check "not linked under ~/.claude" "$( [ -e "$HOME/.claude/skills/one" ] && echo 0 || echo 1)"
 teardown
 
-echo "== claude CLI not installed =="
+LEGACY='{"type":"stdio","command":"codex","args":["mcp-server","-c","approval_policy=never"]}'
+CUSTOM='{"type":"stdio","command":"/opt/my-codex-wrapper","args":[]}'
+log() { cat "$SANDBOX/claude.log" 2>/dev/null; }
+allow() { jq -c '.permissions.allow' "$HOME/.claude/settings.json"; }
+
+echo "== remove_codex_mcp removes legacy registrations in every scope =="
 setup
-stub_claude absent
-OUT="$(run_helper)"
-check "still installs copies" "$(exists "$(skill_dir adversarial-code-review)/SKILL.md")"
-check "notes claude is missing" "$(contains "$OUT" "claude CLI not found")"
+mkdir -p "$HOME/.claude" "$SANDBOX/projA" "$SANDBOX/projB"
+projA="$(cd "$SANDBOX/projA" && pwd)"
+projB="$(cd "$SANDBOX/projB" && pwd)"
+jq -n --argjson l "$LEGACY" --arg a "$projA" --arg b "$projB" \
+    '{mcpServers:{codex:$l}, projects:{($a):{mcpServers:{codex:$l}}, ($b):{mcpServers:{}}}}' >"$HOME/.claude.json"
+echo '{"permissions":{"allow":["Bash","mcp__codex"]}}' >"$HOME/.claude/settings.json"
+OUT="$(run remove_codex_mcp)"
+check "user entry removed" "$(eq "$(jq -c '.mcpServers' "$HOME/.claude.json")" '{}')"
+check "removed from the project it lives in" "$(contains "$(log)" "$projA: mcp remove -s local codex")"
+check "project entry removed" "$(eq "$(jq -c --arg a "$projA" '.projects[$a].mcpServers' "$HOME/.claude.json")" '{}')"
+check "other projects untouched" "$(lacks "$(log)" "$projB:")"
+check "drops mcp__codex" "$(eq "$(allow)" '["Bash"]')"
+check "says so" "$(contains "$OUT" "Removed mcp__codex")"
 teardown
 
-echo "== download failure leaves no empty dir =="
+echo "== a custom codex registration is kept, with its permission =="
 setup
-stub_claude missing-plugin
-export CURL_SHOULD_FAIL=1
-OUT="$(run_helper)"
-unset CURL_SHOULD_FAIL
-check "no leftover dir" "$(missing "$(skill_dir adversarial-code-review)")"
-check "warns about the failure" "$(contains "$OUT" "failed to download")"
+mkdir -p "$HOME/.claude"
+jq -n --argjson c "$CUSTOM" '{mcpServers:{codex:$c}}' >"$HOME/.claude.json"
+echo '{"permissions":{"allow":["Bash","mcp__codex"]}}' >"$HOME/.claude/settings.json"
+OUT="$(run remove_codex_mcp)"
+check "claude mcp remove not called" "$(eq "$(log)" "")"
+check "custom entry kept" "$(eq "$(jq -r '.mcpServers.codex.command' "$HOME/.claude.json")" "/opt/my-codex-wrapper")"
+check "permission kept" "$(eq "$(allow)" '["Bash","mcp__codex"]')"
 teardown
+
+echo "== a legacy entry for a folder that is gone is reported =="
+setup
+mkdir -p "$HOME/.claude"
+jq -n --argjson l "$LEGACY" --arg g "$SANDBOX/gone" '{projects:{($g):{mcpServers:{codex:$l}}}}' >"$HOME/.claude.json"
+OUT="$(run remove_codex_mcp)"
+check "warns with the folder" "$(contains "$OUT" "from $SANDBOX/gone")"
+teardown
+
+echo "== the permission stays when this run removed nothing =="
+setup
+mkdir -p "$HOME/.claude"
+echo '{"mcpServers":{}}' >"$HOME/.claude.json"
+echo '{"permissions":{"allow":["Bash","mcp__codex"]}}' >"$HOME/.claude/settings.json"
+OUT="$(run remove_codex_mcp)"
+check "permission kept (it may serve a .mcp.json server)" "$(eq "$(allow)" '["Bash","mcp__codex"]')"
+teardown
+
+echo "== CLAUDE_CONFIG_DIR is honored, like the claude CLI =="
+setup
+cdir="$SANDBOX/altconfig"
+mkdir -p "$cdir" "$HOME/.claude"
+jq -n --argjson c "$CUSTOM" '{mcpServers:{codex:$c}}' >"$HOME/.claude.json"
+jq -n --argjson l "$LEGACY" '{mcpServers:{codex:$l}}' >"$cdir/.claude.json"
+echo '{"permissions":{"allow":["mcp__codex"]}}' >"$cdir/settings.json"
+OUT="$(TEST_CONFIG_DIR="$cdir" run remove_codex_mcp)"
+check "legacy entry removed from the override config" "$(eq "$(jq -c '.mcpServers' "$cdir/.claude.json")" '{}')"
+check "default config untouched" "$(eq "$(jq -r '.mcpServers.codex.command' "$HOME/.claude.json")" "/opt/my-codex-wrapper")"
+check "permission dropped from the override settings" "$(eq "$(jq -c '.permissions.allow' "$cdir/settings.json")" '[]')"
+teardown
+
+echo "== nothing to clean leaves both files alone =="
+setup
+mkdir -p "$HOME/.claude"
+echo '{"mcpServers":{}}' >"$HOME/.claude.json"
+echo '{"permissions":{"allow":["Bash"]}}' >"$HOME/.claude/settings.json"
+OUT="$(run remove_codex_mcp)"
+check "no output" "$(eq "$OUT" "")"
+check "settings unchanged" "$(eq "$(allow)" '["Bash"]')"
+check "claude mcp remove not called" "$(eq "$(log)" "")"
+teardown
+
+echo "== the repo's own skills all have SKILL.md frontmatter =="
+for f in "$REPO_DIR"/claude-skills/*/SKILL.md; do
+    name="$(basename "$(dirname "$f")")"
+    check "$name has a matching name: field" "$(contains "$(head -5 "$f")" "name: $name")"
+done
 
 echo ""
 echo "$PASS passed, $FAIL failed"
