@@ -16,3 +16,4 @@ test:
 	./tests/test_gh_cli.sh
 	./tests/test_agent_identity.sh
 	./tests/test_claude_output_styles.sh
+	./tests/test_claude_hooks.sh

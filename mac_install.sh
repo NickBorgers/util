@@ -167,7 +167,14 @@ source "$SCRIPT_DIR/lib/claude-skills.sh"
 install_claude_skills "$SCRIPT_DIR/claude-skills"
 remove_codex_mcp
 
-# 10. Summary
+# 10. Install Claude Code hooks
+echo ""
+echo "Installing Claude Code hooks..."
+# shellcheck source=lib/claude-hooks.sh
+source "$SCRIPT_DIR/lib/claude-hooks.sh"
+configure_session_retro_hook "$SCRIPT_DIR/claude-hooks/session-retro/session-retro.sh"
+
+# 11. Summary
 echo ""
 echo "=== Done ==="
 echo ""
