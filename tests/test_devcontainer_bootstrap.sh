@@ -427,6 +427,23 @@ check "says to log in" "$(contains "$OUT" "gh auth login")"
 check "mounts no token" "$(not_called "gh-token")"
 teardown
 
+echo "== a project with a Firecrawl token file gets it at /run/util/firecrawl-mcp-token =="
+setup
+seed_credentials
+FC_FILE="$HOME/.config/util/firecrawl-mcp-token-work"
+mkdir -p "${FC_FILE%/*}"; printf tok > "$FC_FILE"
+run dcr /work >/dev/null
+check "mounts the project token" "$(called "source=$FC_FILE,target=/run/util/firecrawl-mcp-token")"
+teardown
+
+echo "== a project without a Firecrawl token file gets no mount =="
+setup
+seed_credentials
+mkdir -p "$HOME/.config/util"; printf tok > "$HOME/.config/util/firecrawl-mcp-token-other"
+run dcr /work >/dev/null
+check "mounts no Firecrawl token" "$(not_called "firecrawl-mcp-token")"
+teardown
+
 echo "== a UTIL_DIR that is not a checkout is not mounted =="
 setup
 seed_credentials

@@ -422,6 +422,21 @@ function _devcontainer_util_mounts() {
 		_DC_MOUNTS+=(--mount "type=bind,source=$codex_file,target=/run/util/codex-auth.json")
 	fi
 
+	# Firecrawl MCP token for this project (firecrawl-mcp on dockergeneric, see
+	# host-config-as-code services/applications/firecrawl-mcp). Per project, not
+	# per machine: only a project with a host file named after its folder gets
+	# one, so each project has its own revocable token. Read-only like every
+	# /run/util mount (lib/docker-runtime.sh).
+	local fc_proj fc_token
+	fc_proj="$workspace"
+	[ "$fc_proj" = "." ] && fc_proj="$PWD"
+	fc_proj="${fc_proj%/}"
+	fc_proj="${fc_proj##*/}"
+	fc_token="${UTIL_FIRECRAWL_TOKEN_DIR:-$HOME/.config/util}/firecrawl-mcp-token-$fc_proj"
+	if [ -n "$fc_proj" ] && [ -s "$fc_token" ]; then
+		_DC_MOUNTS+=(--mount "type=bind,source=$fc_token,target=/run/util/firecrawl-mcp-token")
+	fi
+
 	# Host-authored Claude config the bootstrap cannot recreate: global
 	# CLAUDE.md, hand-written agents, synced skills. Mounted read-only under a
 	# staging path and symlinked into ~/.claude by the bootstrap, rather than over
