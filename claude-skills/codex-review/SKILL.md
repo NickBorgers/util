@@ -1,7 +1,6 @@
 ---
 name: codex-review
 description: Get an independent critical review from OpenAI Codex (a different model family) of the current code changes or of a design doc or plan, then fix and re-review until no material issues remain.
-disable-model-invocation: true
 argument-hint: "[--uncommitted | --base <branch> | --commit <sha> | <doc-path>...]"
 ---
 
