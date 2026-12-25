@@ -86,11 +86,20 @@ check "downloads nothing" "$(not_called "download/")"
 check "installs nothing" "$([ -e "$HOME/.local/bin/gh" ] && echo 0 || echo 1)"
 teardown
 
-echo "== git is wired to gh only when a token was handed in =="
+echo "== git is wired to gh only where the per-project gh config is mounted =="
 setup
-printf '#!/bin/sh\necho "gh $*" >>"$CALLS"\n' >"$SANDBOX/bin/gh"; chmod +x "$SANDBOX/bin/gh"
-install_it >/dev/null
-check "no setup-git without /run/util/gh-token" "$(not_called "auth setup-git")"
+printf '#!/bin/sh\nexit 0\n' >"$SANDBOX/bin/gh"; chmod +x "$SANDBOX/bin/gh"
+MI="$SANDBOX/mountinfo"; : >"$MI"
+GH_MOUNTINFO="$MI" install_it >/dev/null
+check "a host's git config stands" "$([ -e "$HOME/.gitconfig" ] && echo 0 || echo 1)"
+printf '1 2 0:1 / %s rw - ext4 /dev/x rw\n' "$HOME/.config/gh" >"$MI"
+GH_MOUNTINFO="$MI" install_it >/dev/null
+GH_MOUNTINFO="$MI" install_it >/dev/null
+WANT="$(printf '\n!%s auth git-credential' "$SANDBOX/bin/gh")"
+for h in github.com gist.github.com; do
+    GOT="$(git config --global --get-all "credential.https://$h.helper")"
+    check "helper for $h, before any login, not repeated on a rerun" "$([ "$GOT" = "$WANT" ] && echo 1 || echo 0)"
+done
 teardown
 
 echo ""
