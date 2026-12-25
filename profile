@@ -357,6 +357,23 @@ function _claude_project_key() {
 	printf '%s' "$abs" | sed 's/[^A-Za-z0-9]/-/g'
 }
 
+# True when a project must get nothing from this host: no logins, no tokens, no
+# Claude/Codex state, and no /util, which is writable and which host shells source.
+# The project asks for it in its devcontainer.json:
+#   "customizations": { "util": { "isolated": true } }
+# Such a project must also mount its own .devcontainer read-only, or code in the
+# container could remove the setting. The devcontainer CLI does the parsing, because
+# the file allows comments. It is only asked when the word appears, and a file that
+# cannot be read counts as isolated: withholding logins is the safe mistake.
+function _devcontainer_isolated() {
+	local workspace="$1" json
+	grep -qs '"isolated"' "$workspace/.devcontainer/devcontainer.json" \
+		"$workspace/.devcontainer.json" || return 1
+	json="$(devcontainer read-configuration --workspace-folder "$workspace" 2>/dev/null)"
+	[ "$(jq -r '.configuration | if type == "object" then .customizations.util.isolated == true else "unreadable" end' \
+		<<<"$json" 2>/dev/null)" != false ]
+}
+
 # Sets _DC_MOUNTS to the bind mounts every container should get.
 #
 # A devcontainer is otherwise whatever its base image shipped: no profile, no
@@ -379,6 +396,12 @@ function _devcontainer_util_mounts() {
 	# pass through untouched otherwise; see lib/docker-runtime.sh.
 	if [ -x "$UTIL_DIR/lib/docker-runtime.sh" ]; then
 		_DC_MOUNTS+=(--docker-path "$UTIL_DIR/lib/docker-runtime.sh")
+	fi
+
+	# The runtime wrapper above still applies; everything below is host data.
+	if _devcontainer_isolated "$workspace"; then
+		echo "Isolated project: no host credentials, agent state or /util are mounted." >&2
+		return 0
 	fi
 
 	# Only mount a real checkout. Docker creates a missing bind source as a
@@ -541,6 +564,8 @@ function _devcontainer_util_mounts() {
 # UTIL_FORCE_BOOTSTRAP=1 re-runs it anyway.
 function _devcontainer_util_bootstrap() {
 	local workspace="$1" key
+	# No /util to bootstrap from, on purpose.
+	_devcontainer_isolated "$workspace" && return 0
 	key="$(_claude_project_key "$workspace")"
 	devcontainer exec --workspace-folder "$workspace" bash -lc '
 		stamp="$HOME/.util-bootstrapped"

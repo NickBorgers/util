@@ -34,6 +34,8 @@ setup() {
     cat >"$SANDBOX/bin/devcontainer" <<'STUB'
 #!/bin/bash
 { echo "=== devcontainer"; printf '%s\n' "$@"; } >> "$CALLS"
+[ "${1:-}" = read-configuration ] && printf '%s\n' "${DC_CONFIG_STUB:-}"
+exit 0
 STUB
     chmod +x "$SANDBOX/bin/devcontainer"
 
@@ -484,6 +486,41 @@ check "writes the token" "$(eq "$(cat "$GH_FILE" 2>/dev/null)" "gho_TESTGH")"
 check "keeps the file private" "$(eq "$(stat -c %a "$GH_FILE" 2>/dev/null)" "600")"
 check "mounts it at /run/util/gh-token" "$(called "source=$GH_FILE,target=/run/util/gh-token")"
 check "never mounts ~/.config/gh" "$(not_called ".config/gh")"
+teardown
+
+echo "== a project marked isolated in devcontainer.json gets nothing from the host =="
+setup
+seed_credentials
+mkdir -p "$SANDBOX/proj/.devcontainer"
+echo '{"customizations":{"util":{"isolated":true}}}' >"$SANDBOX/proj/.devcontainer/devcontainer.json"
+printf tok >"$HOME/.config/util/firecrawl-mcp-token-proj"
+OUT="$(DC_CONFIG_STUB='{"configuration":{"customizations":{"util":{"isolated":true}}}}' GH_STUB_TOKEN=gho_TESTGH run dcr "$SANDBOX/proj")"
+check "brings the container up" "$(arg "up")"
+check "keeps the runtime wrapper" "$(called "docker-runtime.sh")"
+check "passes no mounts at all" "$(not_called "type=bind")"
+check "runs no bootstrap" "$(not_called "/util/linux_install.sh")"
+check "says so" "$(contains "$OUT" "Isolated project")"
+teardown
+
+echo "== an unreadable config that mentions isolation fails closed =="
+setup
+seed_credentials
+mkdir -p "$SANDBOX/proj/.devcontainer"
+echo '{"isolated" broken' >"$SANDBOX/proj/.devcontainer/devcontainer.json"
+GH_STUB_TOKEN=gho_TESTGH run dcr "$SANDBOX/proj" >/dev/null
+check "passes no mounts" "$(not_called "type=bind")"
+teardown
+
+echo "== isolated: false, or the word used elsewhere, changes nothing =="
+setup
+seed_credentials
+mkdir -p "$SANDBOX/proj/.devcontainer"
+echo '{"customizations":{"util":{"isolated":false}}}' >"$SANDBOX/proj/.devcontainer/devcontainer.json"
+DC_CONFIG_STUB='{"configuration":{"customizations":{"util":{"isolated":false}}}}' GH_STUB_TOKEN=gho_TESTGH run dcr "$SANDBOX/proj" >/dev/null
+check "still mounts the token" "$(called "target=/run/util/gh-token")"
+: >"$CALLS"
+DC_CONFIG_STUB='{"configuration":{"name":"x"}}' GH_STUB_TOKEN=gho_TESTGH run dcr "$SANDBOX/proj" >/dev/null
+check "still mounts it with no util block" "$(called "target=/run/util/gh-token")"
 teardown
 
 echo "== gh logged out on the host: no token, a clear note =="
