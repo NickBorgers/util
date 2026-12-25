@@ -125,6 +125,39 @@ check "it stays loaded" "$(eq "$(cat "$HOME/.claude/skills/adversarial-code-revi
 check "nothing said about it" "$(lacks "$OUT" "adversarial")"
 teardown
 
+echo "== a skills folder linked to a read-only host mount is made local =="
+setup
+host="$SANDBOX/hostskills"
+mkdir -p "$HOME/.claude" "$host/synced"
+ln -s /nonexistent/util/one "$host/one"
+ln -s /nonexistent/util/gone "$host/gone"
+ln -s "$host" "$HOME/.claude/skills"
+chmod 555 "$host"
+if [ -w "$host" ]; then
+    echo "  skip - running as root, cannot make a folder read-only"
+else
+    OUT="$(run install_claude_skills "$SANDBOX/src")"
+    check "skills is a real folder" "$( [ -L "$HOME/.claude/skills" ] && echo 0 || echo 1)"
+    check "repo copy is linked" "$(is_symlink_to "$HOME/.claude/skills/one" "$SANDBOX/src/one")"
+    check "host skill that resolves is kept" "$( [ -d "$HOME/.claude/skills/synced" ] && echo 1 || echo 0)"
+    check "dangling host link is dropped" "$( [ -L "$HOME/.claude/skills/gone" ] && echo 0 || echo 1)"
+    check "host folder is untouched" "$(is_symlink_to "$host/one" /nonexistent/util/one)"
+    check "no warning" "$(lacks "$OUT" "WARNING")"
+    OUT="$(run install_claude_skills "$SANDBOX/src")"
+    check "a second run changes nothing" "$(contains "$OUT" "one already linked")"
+fi
+chmod 755 "$host"
+teardown
+
+echo "== a writable linked skills folder stays linked =="
+setup
+mkdir -p "$HOME/.claude" "$SANDBOX/dotfiles"
+ln -s "$SANDBOX/dotfiles" "$HOME/.claude/skills"
+OUT="$(run install_claude_skills "$SANDBOX/src")"
+check "still a symlink" "$(is_symlink_to "$HOME/.claude/skills" "$SANDBOX/dotfiles")"
+check "skill linked through it" "$(is_symlink_to "$SANDBOX/dotfiles/one" "$SANDBOX/src/one")"
+teardown
+
 echo "== skills go to CLAUDE_CONFIG_DIR when it is set =="
 setup
 OUT="$(TEST_CONFIG_DIR="$SANDBOX/altconfig" run install_claude_skills "$SANDBOX/src")"

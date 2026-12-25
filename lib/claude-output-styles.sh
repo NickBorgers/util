@@ -10,6 +10,9 @@
 #
 # Written for bash 3.2 so it works with the /bin/bash that ships on macOS.
 
+# shellcheck source=lib/claude-readonly-dir.sh
+source "${BASH_SOURCE[0]%/*}/claude-readonly-dir.sh"
+
 # Symlinks every *.md file in $1 (the repo's claude-output-styles directory)
 # into $HOME/.claude/output-styles/. Safe to re-run: already-correct symlinks
 # are left alone, and anything else found at the destination (a real file, a
@@ -21,6 +24,10 @@ install_claude_output_styles() {
     local src_dir="$1" dest_dir="$HOME/.claude/output-styles" src dest name
 
     [ -d "$src_dir" ] || return 0
+    if ! unshare_readonly_dir "$dest_dir"; then
+        echo "  WARNING: could not replace read-only $dest_dir; output styles not linked."
+        return 0
+    fi
     mkdir -p "$dest_dir"
 
     for src in "$src_dir"/*.md; do
