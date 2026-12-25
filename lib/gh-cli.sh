@@ -2,9 +2,9 @@
 # Installs the GitHub CLI where it is missing - which is every devcontainer built
 # from a stock base image - and wires git to use it.
 #
-# Credentials are not handled here: dcs/dcr mount the host's token at
-# /run/util/gh-token and the profile exports it as GH_TOKEN, which gh and the
-# git credential helper below both honour.
+# Credentials are not handled here: dcs/dcr mount a per-project gh config at
+# ~/.config/gh, where `gh auth login`, run once in the container, saves its login.
+# The git credential helper below asks gh for it.
 #
 # Written for bash 3.2.
 
@@ -48,12 +48,19 @@ install_gh() {
     rm -rf "$tmp"
 }
 
-# Let git push and pull over https with the same token. Only inside a container
-# that was handed one: on a host, the user's own git config stands.
+# Let git push and pull over https with gh's login. Only inside a container that
+# was given the per-project gh config: on a host, the user's own git config stands.
+# Written directly rather than with `gh auth setup-git`, which refuses until gh is
+# logged in, and the bootstrap runs before the first `gh auth login`.
 _configure_gh_git() {
-    [ -r /run/util/gh-token ] || return 0
+    grep -qF " $HOME/.config/gh " "${GH_MOUNTINFO:-/proc/self/mountinfo}" 2>/dev/null || return 0
     command -v git &>/dev/null || return 0
-    GH_TOKEN="$(cat /run/util/gh-token)" gh auth setup-git 2>/dev/null \
-        && echo "  git credential helper set to gh."
-    return 0
+    local host key
+    for host in github.com gist.github.com; do
+        key="credential.https://$host.helper"
+        # The empty entry clears helpers inherited from the system config.
+        git config --global --replace-all "$key" "" \
+            && git config --global --add "$key" "!$(command -v gh) auth git-credential" || return 0
+    done
+    echo "  git credential helper set to gh."
 }

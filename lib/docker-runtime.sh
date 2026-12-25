@@ -14,8 +14,8 @@
 #
 #   mounts   The devcontainer CLI's --mount cannot say "readonly", so mounts
 #            whose target is one of the host-derived paths below are made
-#            read-only here: the Claude access token, the sanitized Codex
-#            login, the host's Claude config
+#            read-only here: /run/util (the sanitized Codex login, the
+#            Firecrawl token), the host's Claude config
 #            and the host's ~/.claude.json. The shared project state
 #            (.../.claude/projects/<key>) is read-write; its memory
 #            subdirectory is read-only with UTIL_SHARE_MEMORY=ro.

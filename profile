@@ -174,86 +174,6 @@ fi
 # devcontainers base images uses `vscode`; override for one that does not.
 : "${UTIL_DEVCONTAINER_USER:=vscode}"
 
-# Where the container's copy of the host's Claude access token lives. Not under
-# ~/.claude, so it can be mounted without exposing the host login beside it.
-function _claude_container_token_file() {
-	echo "${UTIL_CLAUDE_TOKEN_FILE:-$HOME/.config/util/claude-oauth-token}"
-}
-
-# Derive the container's Claude token from the host login, with no prompts.
-#
-# Only the short-lived access token is handed over, never the refresh token.
-# The refresh token rotates on use, so a copy in a container could invalidate
-# the host's; with only the access token the container cannot refresh anything,
-# and the host stays the sole refresher. The cost is that a container's login
-# lasts as long as the access token (hours): re-run dcs, which rewrites the file
-# in place, so a running container's mount sees it and new shells pick it up.
-#
-# Takes the host's token as it is, so run claude on the host if it has expired.
-function _ensure_claude_container_token() {
-	local creds="$HOME/.claude/.credentials.json"
-	local file token expires_ms now_ms
-	file="$(_claude_container_token_file)"
-
-	# A long-lived token (`claude setup-token`, valid about a year, no refresh
-	# token) beats the host's short-lived access token. It is the same file the
-	# devcontainer's init-host-credentials.sh reads, so both paths agree.
-	local ll_file ll_token
-	ll_file="${XDG_CONFIG_HOME:-$HOME/.config}/claude-devcontainer/oauth-token"
-	ll_token="$(printf '%s' "${CLAUDE_DEVCONTAINER_OAUTH_TOKEN:-}" | tr -d '[:space:]')"
-	if [ -z "$ll_token" ] && [ -s "$ll_file" ]; then
-		ll_token="$(tr -d '[:space:]' <"$ll_file")"
-	fi
-	if [ -n "$ll_token" ]; then
-		mkdir -p "$(dirname "$file")" && chmod 700 "$(dirname "$file")"
-		( umask 077; printf '%s\n' "$ll_token" >"$file" )
-		echo "Container Claude token set from the long-lived token." >&2
-		return 0
-	fi
-
-	[ -r "$creds" ] || return 0
-
-	if command -v jq &>/dev/null; then
-		token="$(jq -r '.claudeAiOauth.accessToken // empty' "$creds" 2>/dev/null)"
-		expires_ms="$(jq -r '.claudeAiOauth.expiresAt // empty' "$creds" 2>/dev/null)"
-	elif command -v python3 &>/dev/null; then
-		token="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("claudeAiOauth",{}).get("accessToken",""))' "$creds" 2>/dev/null)"
-		expires_ms="$(python3 -c 'import json,sys; print(json.load(open(sys.argv[1])).get("claudeAiOauth",{}).get("expiresAt",""))' "$creds" 2>/dev/null)"
-	fi
-	if [ -z "${token:-}" ]; then
-		echo "No Claude login found on the host; the container will need its own login." >&2
-		return 0
-	fi
-
-	now_ms=$(( $(date +%s) * 1000 ))
-	if [ -n "${expires_ms:-}" ] && [ "$expires_ms" -le "$now_ms" ] 2>/dev/null; then
-		echo "The host Claude token has expired; run claude on the host, then dcs again." >&2
-		echo "  Or make it permanent: run \`claude setup-token\`, then paste the token here." >&2
-		if [ -t 0 ] && [ -t 2 ]; then
-			local pasted
-			read -r -s -p "  Long-lived token (Enter to skip): " pasted >&2 || true
-			echo >&2
-			pasted="$(printf '%s' "$pasted" | tr -d '[:space:]')"
-			if [ -n "$pasted" ]; then
-				mkdir -p "$(dirname "$ll_file")" && chmod 700 "$(dirname "$ll_file")"
-				( umask 077; printf '%s\n' "$pasted" >"$ll_file" )
-				mkdir -p "$(dirname "$file")" && chmod 700 "$(dirname "$file")"
-				( umask 077; printf '%s\n' "$pasted" >"$file" )
-				echo "  Saved to $ll_file." >&2
-				return 0
-			fi
-		fi
-		echo "  The container will need its own login until then." >&2
-		return 0
-	fi
-
-	mkdir -p "$(dirname "$file")" && chmod 700 "$(dirname "$file")"
-	( umask 077; printf '%s\n' "$token" >"$file" )
-	if [ -n "${expires_ms:-}" ]; then
-		echo "Container Claude token refreshed from the host; valid for about $(( (expires_ms - now_ms) / 3600000 ))h." >&2
-	fi
-}
-
 # Where the container's sanitized copy of the host's Codex login lives. Not under
 # ~/.codex, so it can be mounted without exposing the host login beside it.
 function _codex_container_auth_file() {
@@ -328,27 +248,6 @@ print(json.loads(base64.urlsafe_b64decode(p+"=="*2)).get("exp","") if p else "")
 	fi
 }
 
-# The container's copy of the host's GitHub token, so gh and git work inside it.
-# Unlike Claude's, a gh OAuth token does not rotate, so sharing it cannot log the
-# host out; it is still handed over as a read-only file, never ~/.config/gh.
-function _gh_container_token_file() {
-	echo "${UTIL_GH_TOKEN_FILE:-$HOME/.config/util/gh-token}"
-}
-
-function _ensure_gh_container_token() {
-	local file token
-	file="$(_gh_container_token_file)"
-	command -v gh &>/dev/null || return 0
-	token="$(gh auth token 2>/dev/null)"
-	if [ -z "$token" ]; then
-		echo "gh is not logged in on the host; the container will have no GitHub access." >&2
-		echo "  Run: gh auth login" >&2
-		return 0
-	fi
-	mkdir -p "$(dirname "$file")" && chmod 700 "$(dirname "$file")"
-	( umask 077; printf '%s\n' "$token" >"$file" )
-}
-
 # The folder name Claude Code gives a workspace under ~/.claude/projects: the
 # absolute path with every non-alphanumeric character turned into a dash.
 function _claude_project_key() {
@@ -419,25 +318,13 @@ function _devcontainer_util_mounts() {
 	# Mounts that must be read-only are named in lib/docker-runtime.sh, which adds
 	# the flag on the docker side: the devcontainer CLI's --mount rejects it.
 	#
-	# Claude does not get the host's .credentials.json. Its OAuth refresh token
-	# rotates on use, so a container refreshing from a shared copy invalidates
-	# the host's - and, when the other side presents the already-rotated token,
-	# can get every session logged out at once. Containers get only the access
-	# token (see _ensure_claude_container_token), as a read-only file the
-	# container's profile exports as CLAUDE_CODE_OAUTH_TOKEN.
-	local token_file
-	token_file="$(_claude_container_token_file)"
-	if [ -s "$token_file" ]; then
-		_DC_MOUNTS+=(--mount "type=bind,source=$token_file,target=/run/util/claude-oauth-token")
-	fi
-
-	local gh_token_file
-	gh_token_file="$(_gh_container_token_file)"
-	if [ -s "$gh_token_file" ]; then
-		_DC_MOUNTS+=(--mount "type=bind,source=$gh_token_file,target=/run/util/gh-token")
-	fi
-
-	# Codex likewise gets a sanitized copy (see _ensure_codex_container_auth),
+	# Claude and gh get nothing of the host's login: each project logs in for
+	# itself, once, in the persistent mounts below. Never hand a container a secret
+	# as an environment variable: the devcontainer CLI probes the container's shell
+	# environment and repeats it as `docker exec -e NAME=value`, where every
+	# process listing on the host shows it.
+	#
+	# Codex gets a sanitized copy (see _ensure_codex_container_auth),
 	# not ~/.codex/auth.json: the bootstrap links ~/.codex/auth.json to it.
 	local codex_file
 	codex_file="$(_codex_container_auth_file)"
@@ -549,7 +436,22 @@ function _devcontainer_util_mounts() {
 			&& _DC_MOUNTS+=(--mount "type=bind,source=$cxdir,target=$home/.codex")
 	fi
 
-	# The token alone does not spare you a login: onboarding state lives in
+	# This project's own GitHub login, the same idea: run `gh auth login` in the
+	# container once per project. gh reads it from its config file, so the token is
+	# never in the environment, and git uses it through gh (lib/gh-cli.sh). Kept per
+	# project on the host so it survives dcr. Opt out with UTIL_GH_LOGIN=none.
+	local ghkey ghdir
+	if [ "${UTIL_GH_LOGIN:-persist}" != none ] && ghkey="$(_claude_project_key "$workspace")"; then
+		ghdir="$HOME/.gh-devcontainer/$ghkey"
+		if mkdir -p "$ghdir" && chmod 700 "$HOME/.gh-devcontainer" "$ghdir"; then
+			_DC_MOUNTS+=(--mount "type=bind,source=$ghdir,target=$home/.config/gh")
+			if [ ! -s "$ghdir/hosts.yml" ]; then
+				echo "This project has no GitHub login yet. Inside the container, once: gh auth login" >&2
+			fi
+		fi
+	fi
+
+	# A login alone does not spare you onboarding: that state lives in
 	# ~/.claude.json. That file also holds per-path project history and the
 	# container's own MCP config, so it is mounted aside rather than over the
 	# container's copy, and the bootstrap lifts only the identity keys out.
@@ -588,6 +490,10 @@ function _devcontainer_util_bootstrap() {
 		# ~/.codex may itself be the per-project mount, so only when docker made it.
 		if [ "$(stat -c %u "$HOME/.codex" 2>/dev/null)" = 0 ]; then
 			sudo chown "$(id -u):$(id -g)" "$HOME/.codex" 2>/dev/null || true
+		fi
+		# Likewise ~/.config, the parent of the mounted gh login.
+		if [ "$(stat -c %u "$HOME/.config" 2>/dev/null)" = 0 ]; then
+			sudo chown "$(id -u):$(id -g)" "$HOME/.config" 2>/dev/null || true
 		fi
 		# Codex reads its login through a link to the read-only sanitized copy
 		# (empty refresh token), so it can use the access token but never rotate.
@@ -652,9 +558,7 @@ function _devcontainer_util_warn_stale() {
 function dcs() {
 	_ensure_devcontainer_cli || return 1
 	local workspace="${1:-.}"
-	_ensure_claude_container_token
 	_ensure_codex_container_auth
-	_ensure_gh_container_token
 	_devcontainer_util_mounts "$workspace"
 	_devcontainer_util_warn_stale "$workspace"
 	devcontainer up --workspace-folder "$workspace" "${_DC_MOUNTS[@]}" && \
@@ -665,9 +569,7 @@ function dcs() {
 function dcr() {
 	_ensure_devcontainer_cli || return 1
 	local workspace="${1:-.}"
-	_ensure_claude_container_token
 	_ensure_codex_container_auth
-	_ensure_gh_container_token
 	_devcontainer_util_mounts "$workspace"
 	devcontainer up --workspace-folder "$workspace" --remove-existing-container "${_DC_MOUNTS[@]}" && \
 	_devcontainer_util_bootstrap "$workspace" && \
@@ -727,7 +629,7 @@ alias codex-yolo='codex --dangerously-bypass-approvals-and-sandbox'
 # Current containers have the login file bind-mounted at ~/.claude/.credentials.json,
 # so Claude's own writes reach the host and there is nothing to link. The one job
 # left is clearing a stub with empty tokens (left by a failed refresh), so /login
-# starts clean and the exported-token fallback below can apply. It is truncated,
+# starts clean. It is truncated,
 # not removed: a bind-mounted file cannot be unlinked.
 #
 # Containers created before that mount have the login dir at /host-claude-login
@@ -749,7 +651,7 @@ function _link_claude_login() {
 		cp -f "$cred" "$dir/.credentials.json" && chmod 600 "$dir/.credentials.json" && rm -f "$cred"
 	fi
 	# A stub with empty tokens (left by a failed refresh) is no login. Drop it so
-	# /login starts clean and the exported-token fallback below can apply.
+	# /login starts clean.
 	if [ -f "$dir/.credentials.json" ] \
 		&& ! grep -Eq '"refreshToken" *: *"[^"]+"' "$dir/.credentials.json" 2>/dev/null; then
 		rm -f "$dir/.credentials.json"
@@ -788,22 +690,3 @@ function _link_codex_login() {
 	ln -sfn "$dir/auth.json" "$auth"
 }
 _link_codex_login
-
-# Inside a devcontainer, authenticate Claude with the container-only token
-# dcs/dcr mounted (see _devcontainer_util_mounts) rather than the host login.
-# Only until the container has a login of its own: a project that persists one
-# (~/.claude/.credentials.json, via /login) refreshes it itself, and an exported
-# token would override it and expire within hours.
-# "Has a login" means a non-empty refresh token: Claude leaves a stub with empty
-# tokens behind after a failed refresh, and a stub must not block the fallback.
-if [ -r /run/util/claude-oauth-token ] \
-	&& ! grep -Eq '"refreshToken" *: *"[^"]+"' "$HOME/.claude/.credentials.json" 2>/dev/null; then
-	CLAUDE_CODE_OAUTH_TOKEN="$(cat /run/util/claude-oauth-token)"
-	export CLAUDE_CODE_OAUTH_TOKEN
-fi
-
-# Likewise GitHub: gh and git inside a devcontainer use the host's token.
-if [ -r /run/util/gh-token ]; then
-	GH_TOKEN="$(cat /run/util/gh-token)"
-	export GH_TOKEN
-fi

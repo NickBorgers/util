@@ -112,8 +112,7 @@ setup
 seed_credentials
 run dcr /work >/dev/null
 check "mounts this checkout at /util" "$(called "type=bind,source=$REPO_DIR,target=/util")"
-check "mounts the container Claude token read-only" \
-    "$(called "type=bind,source=$HOME/.config/util/claude-oauth-token,target=/run/util/claude-oauth-token")"
+check "hands over no Claude token" "$(not_called "claude-oauth-token")"
 check "never mounts the host Claude login (refresh token rotates)" "$(not_called ".claude/.credentials.json")"
 check "mounts the host Claude config read-only" "$(called "target=/host-claude.json")"
 check "mounts the sanitized Codex login" \
@@ -129,7 +128,6 @@ setup
 seed_credentials
 run dcs /work >/dev/null
 check "mounts this checkout at /util" "$(called "type=bind,source=$REPO_DIR,target=/util")"
-check "mounts the container Claude token" "$(called "target=/run/util/claude-oauth-token")"
 check "does not recreate the container" "$(not_called "--remove-existing-container")"
 teardown
 
@@ -137,50 +135,7 @@ echo "== credentials that do not exist are not mounted =="
 setup
 run dcr /work >/dev/null
 check "mounts the checkout regardless" "$(called "target=/util")"
-check "no Claude token mount" "$(not_called "claude-oauth-token")"
 check "no Codex mount" "$(not_called "target=/run/util/codex-auth.json")"
-teardown
-
-echo "== the container Claude token comes from the host login, without prompts =="
-setup
-seed_credentials
-OUT="$(run dcr /work)"
-TOKEN_FILE="$HOME/.config/util/claude-oauth-token"
-check "writes the access token" "$(eq "$(cat "$TOKEN_FILE" 2>/dev/null)" "sk-ant-oat01-ACCESS")"
-check "never writes the refresh token" "$([ -f "$TOKEN_FILE" ] && grep -q REFRESH "$TOKEN_FILE" && echo 0 || echo 1)"
-check "keeps the token file private" "$(eq "$(stat -c %a "$TOKEN_FILE" 2>/dev/null)" "600")"
-check "says how long it lasts" "$(contains "$OUT" "valid for about")"
-check "mounts it read-only" "$(called "source=$TOKEN_FILE,target=/run/util/claude-oauth-token")"
-teardown
-
-echo "== dcs refreshes the token in place =="
-setup
-seed_credentials
-run dcs /work >/dev/null
-INODE_BEFORE="$(stat -c %i "$HOME/.config/util/claude-oauth-token")"
-printf '{"claudeAiOauth":{"accessToken":"sk-ant-oat01-NEWER","expiresAt":%s}}' "$(( ($(date +%s) + 7200) * 1000 ))" >"$HOME/.claude/.credentials.json"
-run dcs /work >/dev/null
-check "picks up the host's newer token" "$(eq "$(cat "$HOME/.config/util/claude-oauth-token")" "sk-ant-oat01-NEWER")"
-# A bind-mounted file only follows writes made in place; a rename would leave a
-# running container on the old inode.
-check "rewrites the same file" "$(eq "$(stat -c %i "$HOME/.config/util/claude-oauth-token")" "$INODE_BEFORE")"
-teardown
-
-echo "== an expired host token is not handed over =="
-setup
-seed_credentials
-printf '{"claudeAiOauth":{"accessToken":"sk-ant-oat01-OLD","expiresAt":1000}}' >"$HOME/.claude/.credentials.json"
-OUT="$(run dcr /work)"
-check "says to refresh on the host" "$(contains "$OUT" "has expired")"
-check "writes no token" "$([ -f "$HOME/.config/util/claude-oauth-token" ] && echo 0 || echo 1)"
-check "mounts no token" "$(not_called "claude-oauth-token")"
-teardown
-
-echo "== no host login: container is left to log in itself =="
-setup
-OUT="$(run dcr /work)"
-check "still brings up the container" "$(called "up")"
-check "mounts no token" "$(not_called "claude-oauth-token")"
 teardown
 
 echo "== each project gets its own writable Claude login file =="
@@ -399,14 +354,14 @@ case "${1:-}" in
 esac
 STUB
 chmod +x "$SANDBOX/bin/docker"
-OUT="$(HAVE_MOUNTS="/util /run/util/claude-oauth-token" run dcs "$SANDBOX/proj")"
+OUT="$(HAVE_MOUNTS="/util /run/util/codex-auth.json" run dcs "$SANDBOX/proj")"
 check "names the missing project memory" "$(contains "$OUT" "/home/vscode/.claude/projects/$KEY/memory")"
 check "names a missing host config mount" "$(contains "$OUT" "/host-claude-config/CLAUDE.md")"
 check "does not name a mount it has" "$(not_called_out "$OUT" "created without: /util")"
 check "says to run dcr" "$(contains "$OUT" "Run dcr to recreate it")"
 check "still brings the container up" "$(called "up")"
 : >"$CALLS"
-ALL="$(printf '%s ' /util /run/util/claude-oauth-token /run/util/codex-auth.json /host-claude.json /home/vscode/.claude/.credentials.json /home/vscode/.codex /host-claude-config/CLAUDE.md /host-claude-config/agents /host-claude-config/skills/synced "/home/vscode/.claude/projects/$KEY" "/home/vscode/.claude/projects/$KEY/memory")"
+ALL="$(printf '%s ' /util /run/util/codex-auth.json /host-claude.json /home/vscode/.claude/.credentials.json /home/vscode/.codex /home/vscode/.config/gh /host-claude-config/CLAUDE.md /host-claude-config/agents /host-claude-config/skills/synced "/home/vscode/.claude/projects/$KEY" "/home/vscode/.claude/projects/$KEY/memory")"
 OUT="$(HAVE_MOUNTS="$ALL" run dcs "$SANDBOX/proj")"
 check "silent when nothing is missing" "$(not_called_out "$OUT" "created without")"
 teardown
@@ -477,15 +432,37 @@ check "writes there" "$([ -s "$SANDBOX/elsewhere.json" ] && echo 1 || echo 0)"
 check "mounts from there" "$(called "source=$SANDBOX/elsewhere.json,target=/run/util/codex-auth.json")"
 teardown
 
-echo "== the host's GitHub token reaches the container as a read-only file =="
+echo "== each project gets its own GitHub login, never the host's =="
 setup
 seed_credentials
-GH_STUB_TOKEN=gho_TESTGH run dcr /work >/dev/null
-GH_FILE="$HOME/.config/util/gh-token"
-check "writes the token" "$(eq "$(cat "$GH_FILE" 2>/dev/null)" "gho_TESTGH")"
-check "keeps the file private" "$(eq "$(stat -c %a "$GH_FILE" 2>/dev/null)" "600")"
-check "mounts it at /run/util/gh-token" "$(called "source=$GH_FILE,target=/run/util/gh-token")"
-check "never mounts ~/.config/gh" "$(not_called ".config/gh")"
+KEY="$(source "$REPO_DIR/profile"; _claude_project_key /)"
+GHD="$HOME/.gh-devcontainer/$KEY"
+OUT="$(GH_STUB_TOKEN=gho_TESTGH run dcr /)"
+check "mounts the per-project dir where gh looks" "$(called "type=bind,source=$GHD,target=/home/vscode/.config/gh")"
+check "creates it private on the host" "$(eq "$(stat -c %a "$GHD")" 700)"
+check "never mounts the host's gh config" "$(not_called "source=$HOME/.config/gh")"
+check "the host token is written nowhere" "$(grep -rqF gho_TESTGH "$HOME" "$CALLS" && echo 0 || echo 1)"
+check "says to log in once" "$(contains "$OUT" "no GitHub login yet")"
+check "bootstrap reclaims a ~/.config docker made" "$(called 'if [ "$(stat -c %u "$HOME/.config" 2>/dev/null)" = 0 ]; then')"
+echo "github.com:" >"$GHD/hosts.yml"
+OUT="$(run dcr /)"
+check "a saved login survives dcr" "$(eq "$(cat "$GHD/hosts.yml")" "github.com:")"
+check "and stops the reminder" "$(not_called_out "$OUT" "no GitHub login yet")"
+: >"$CALLS"
+UTIL_GH_LOGIN=none run dcr / >/dev/null
+check "opt-out mounts nothing" "$(not_called ".config/gh")"
+teardown
+
+# The devcontainer CLI repeats the container's shell environment as
+# `docker exec -e NAME=value`, which any process listing on the host shows.
+echo "== the profile exports no mounted secret =="
+setup
+SEC="$SANDBOX/secrets"; mkdir -p "$SEC"
+for f in gh-token claude-oauth-token codex-auth.json firecrawl-mcp-token; do echo "SECRET_$f" >"$SEC/$f"; done
+sed "s#/run/util/#$SEC/#g" "$REPO_DIR/profile" >"$SANDBOX/profile"
+ENVOUT="$(UTIL_DIR="$REPO_DIR" bash -c '. "$1" >/dev/null 2>&1; echo sourced; env' _ "$SANDBOX/profile")"
+check "the profile was sourced" "$(contains "$ENVOUT" "sourced")"
+check "no secret value in the environment" "$(not_called_out "$ENVOUT" "SECRET_")"
 teardown
 
 echo "== a project marked isolated in devcontainer.json gets nothing from the host =="
@@ -517,18 +494,10 @@ seed_credentials
 mkdir -p "$SANDBOX/proj/.devcontainer"
 echo '{"customizations":{"util":{"isolated":false}}}' >"$SANDBOX/proj/.devcontainer/devcontainer.json"
 DC_CONFIG_STUB='{"configuration":{"customizations":{"util":{"isolated":false}}}}' GH_STUB_TOKEN=gho_TESTGH run dcr "$SANDBOX/proj" >/dev/null
-check "still mounts the token" "$(called "target=/run/util/gh-token")"
+check "still mounts the logins" "$(called "target=/home/vscode/.config/gh")"
 : >"$CALLS"
 DC_CONFIG_STUB='{"configuration":{"name":"x"}}' GH_STUB_TOKEN=gho_TESTGH run dcr "$SANDBOX/proj" >/dev/null
-check "still mounts it with no util block" "$(called "target=/run/util/gh-token")"
-teardown
-
-echo "== gh logged out on the host: no token, a clear note =="
-setup
-seed_credentials
-OUT="$(run dcr /work)"
-check "says to log in" "$(contains "$OUT" "gh auth login")"
-check "mounts no token" "$(not_called "gh-token")"
+check "still mounts them with no util block" "$(called "target=/home/vscode/.config/gh")"
 teardown
 
 echo "== a project with a Firecrawl token file gets it at /run/util/firecrawl-mcp-token =="
