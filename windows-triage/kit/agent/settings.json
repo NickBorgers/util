@@ -1,0 +1,8 @@
+{
+  "defaultProvider": "local",
+  "defaultModel": "qwen4",
+  "defaultTools": ["read", "ls", "powershell"],
+  "defaultProjectTrust": "never",
+  "enableAnalytics": false,
+  "extensions": ["-builtin:mcp", "-builtin:llama.cpp", "-builtin:codemode", "-builtin:tool-search"]
+}

@@ -87,6 +87,12 @@ See individual directories for Docker Compose configuration and setup details.
 - **`network_blip`** - Log network diagnostics to `/tmp/network_blips.log` for debugging connectivity issues
 - **`unrar <file>`** - Extract RAR archives using Docker
 
+---
+
+### 🔎 Windows Triage
+
+- **[`windows-triage`](windows-triage/)** - Check a Windows PC for malware with an AI agent and your own model endpoint, with no account sign-in on that PC
+
 ## Demo
 ![demo.gif](demo.gif)
 

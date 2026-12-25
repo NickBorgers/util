@@ -100,6 +100,12 @@ Utilities like `mov-to-gif`, `update-pdf`, `reduce_framerate`, `heic_to_jpeg`, `
 **Usage**: `docker exec -it util bash` to access diagnostic tools
 **Philosophy**: Ad-hoc package installation with `apt install`
 
+#### windows-triage
+**Purpose**: Check a Windows PC for malware with the Pi agent and a no-login model endpoint
+**Implementation**: `build.sh <site-url>` makes a static site with an installer and a kit
+**Not containerized**: The kit runs on the Windows PC. The build needs only curl, zip and perl
+**Rule**: Never commit a real address. `build.sh` writes it into `dist/`, which Git ignores
+
 ### 📦 Backup Services (Middle-Modern Generation)
 
 #### onedrive-backup

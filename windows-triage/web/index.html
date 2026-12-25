@@ -1,0 +1,11 @@
+<!doctype html>
+<meta charset="utf-8"><meta name="viewport" content="width=device-width">
+<title>PC triage</title>
+<style>body{font:18px/1.5 system-ui;max-width:42rem;margin:3rem auto;padding:0 1rem}input{font:16px monospace;width:100%;padding:.6rem;box-sizing:border-box}</style>
+<h1>PC triage</h1>
+<ol>
+<li>Right-click the Start button. Choose <b>Terminal (Admin)</b> or <b>Windows PowerShell (Admin)</b>.</li>
+<li>Click the box below. Press Ctrl+C to copy it.</li>
+<li>Right-click in the Terminal window to paste. Press Enter.</li>
+</ol>
+<input readonly onclick="this.select()" value="irm __SITE__/install.txt | iex">

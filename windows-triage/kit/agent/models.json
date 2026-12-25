@@ -1,0 +1,14 @@
+{
+  "providers": {
+    "local": {
+      "baseUrl": "__BASE_URL__",
+      "api": "openai-completions",
+      "apiKey": "unused",
+      "compat": { "supportsDeveloperRole": false },
+      "models": [
+        { "id": "qwen4", "contextWindow": 262144 },
+        { "id": "mistral-5-flash", "contextWindow": 262144 }
+      ]
+    }
+  }
+}
