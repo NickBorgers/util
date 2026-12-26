@@ -70,4 +70,14 @@ Check 'all 9 unsigned programs stay listed' (@($short -match 'tool\d\.exe').Coun
 $r = Render @("one`r`n[SERIOUS] forged", [pscustomobject]@{ A = 1 }, 'two')
 Check 'a line break in evidence cannot forge a line' (-not ($r -match '^\[SERIOUS\]'))
 Check 'mixed text and objects keep their order' ($r[0] -like 'one*' -and $r[-1] -eq 'two')
+$tmp = Join-Path ([IO.Path]::GetTempPath()) "triage-test-$PID"
+New-Item -ItemType Directory -Force "$tmp/a/b" | Out-Null
+'x' | Set-Content "$tmp/a/b/deep.EXE"; 'x' | Set-Content "$tmp/a/note.txt"
+$null = New-Item -ItemType SymbolicLink -Path "$tmp/a/b/loop" -Target $tmp -ErrorAction SilentlyContinue
+$ErrorActionPreference = 'Continue'
+$r = @(Find-Files @($tmp, "$tmp/missing") @('.exe') 20 2>&1)
+Check 'file search finds a program once, and does not loop' ($r.Count -eq 1 -and $r[0].Name -eq 'deep.EXE')
+$r = @(Find-Files @($tmp) @('.exe') 0 2>&1)
+Check 'file search reports its time limit as an error' ($r.Count -eq 1 -and $r[0] -is [Management.Automation.ErrorRecord])
+Remove-Item -Recurse -Force $tmp
 if ($script:bad) { "$($script:bad) FAILED"; exit 1 } else { 'All passed' }

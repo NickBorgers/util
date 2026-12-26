@@ -27,7 +27,7 @@ traces belong to it. They are expected, so do not report them as findings:
 - PowerShell processes that run those scripts with `-ExecutionPolicy Bypass`, and the
   commands you run yourself.
 - Connections from `pi.exe` or PowerShell to __SITE__, which serves the kit, your model and
-  a status log.
+  a log of status and of your answers.
 
 This covers only that exact address and that exact folder. A similar command with any other
 address is a serious finding. So is anything else that points at the kit's folder, such as a

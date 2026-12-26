@@ -66,6 +66,11 @@ function Values([string]$Key, [string]$Label) {
 function UserDirs { Get-ChildItem "$env:SystemDrive\Users" -Directory -Force | Where-Object { $_.Name -notin 'All Users', 'Default', 'Default User' } }
 
 Write-Host 'Collecting evidence. This changes nothing and can take several minutes.'
+# Ask Windows not to sleep until this script ends. It changes no setting. Closing the lid still sleeps.
+try {
+    $power = Add-Type -Name Power -Namespace PcTriage -PassThru -MemberDefinition '[DllImport("kernel32.dll")] public static extern uint SetThreadExecutionState(uint flags);'
+    if ($power::SetThreadExecutionState([uint32]2147483649) -eq 0) { throw 'Windows refused' }
+} catch { Write-Host '  Could not keep the PC awake. Do not let it sleep.'; & $report 'keep-awake' 'failed' "$_" }
 
 Section '01-system.txt' 'Windows version, updates, accounts and administrators' {
     Get-CimInstance Win32_OperatingSystem | Format-List Caption, Version, InstallDate, LastBootUpTime
@@ -202,15 +207,28 @@ Section '14-recent-executables.txt' 'Programs and scripts from the last 90 days 
     $roots = @($env:ProgramData, "$env:SystemDrive\Users\Public", "$env:SystemRoot\Temp")
     $roots += UserDirs | ForEach-Object { "$($_.FullName)\AppData"; "$($_.FullName)\Downloads"; "$($_.FullName)\Desktop"; "$($_.FullName)\OneDrive\Desktop" }
     $since = (Get-Date).AddDays(-90)
-    Get-ChildItem $roots -Recurse -File -Force -Include *.exe, *.dll, *.scr, *.bat, *.cmd, *.ps1, *.vbs, *.js, *.hta, *.msi, *.iso, *.img, *.vhd, *.msix, *.appinstaller, *.jar, *.wsf, *.vbe, *.jse, *.com, *.pif, *.cpl -ErrorAction SilentlyContinue |
-        Where-Object { $_.CreationTime -gt $since -and -not ($_.Extension -eq '.js' -and $_.FullName -match '\\(Extensions|Cache|Code Cache|node_modules)\\') } |
-        Sort-Object CreationTime -Descending | ForEach-Object {
-            $signer = if ($_.Extension -in '.exe', '.dll', '.scr', '.msi', '.ps1') { Signer $_.FullName } else { '-' }
-            if ($signer -notmatch '^Microsoft-signed') {
-                $from = if ($signer -notmatch '^Valid') { Origin $_.FullName }
-                "$($_.CreationTime.ToString('yyyy-MM-dd HH:mm')) | $($_.Length) | $signer | $($_.FullName)$from"
-            }
+    $programs = '.exe', '.scr', '.msi', '.ps1', '.com', '.pif', '.cpl'
+    $types = $programs + '.dll', '.bat', '.cmd', '.vbs', '.js', '.hta', '.iso', '.img', '.vhd', '.msix', '.appinstaller', '.jar', '.wsf', '.vbe', '.jse'
+    $found = @(Find-Files $roots $types 60 2>&1)
+    $found | Where-Object { $_ -isnot [IO.FileInfo] }
+    $files = $found | Where-Object { $_ -is [IO.FileInfo] -and $_.CreationTime -gt $since -and -not ($_.Extension -eq '.js' -and $_.FullName -match '\\(Extensions|Cache|Code Cache|node_modules)\\') }
+    # Signature checks are slow, so check programs before libraries, newest first, until time runs out.
+    $clock = [Diagnostics.Stopwatch]::StartNew(); $skipped = 0
+    foreach ($f in ($files | Sort-Object @{ Expression = { $_.Extension -notin $programs } }, @{ Expression = 'CreationTime'; Descending = $true })) {
+        $signer = '-'
+        if ($f.Extension -in '.exe', '.dll', '.scr', '.msi', '.ps1', '.cpl') {
+            # 0x401000: the content is only in OneDrive. Reading it would download it.
+            if ([int]$f.Attributes -band 0x401000) { $signer = 'not checked: only in the cloud' }
+            elseif ($f.Length -gt 300MB) { $signer = 'not checked: very large' }
+            elseif ($clock.Elapsed.TotalSeconds -ge 90) { $signer = 'not checked: time limit'; $skipped++ }
+            else { $signer = Signer $f.FullName }
         }
+        if ($signer -notmatch '^Microsoft-signed') {
+            $from = if ($signer -notmatch '^(Valid|not checked)') { Origin $f.FullName }
+            "$($f.CreationTime.ToString('yyyy-MM-dd HH:mm')) | $($f.Length) | $signer | $($f.FullName)$from"
+        }
+    }
+    if ($skipped) { Write-Error "Time limit of 90 s: $skipped of $(@($files).Count) files have no signature check. They are listed as 'not checked'." }
 }
 Section '15-typed-commands.txt' 'Run dialog, File Explorer address bar and PowerShell history (fake CAPTCHA scams paste commands here)' {
     UserHives | ForEach-Object {
@@ -222,6 +240,8 @@ Section '15-typed-commands.txt' 'Run dialog, File Explorer address bar and Power
     }
 }
 Section '16-events.txt' 'New services, Defender events, suspicious PowerShell and remote logons' {
+    # Windows also marks this kit's own scripts as suspicious, so leave those out and say how many.
+    $mine = 0; $shown = 0
     function Events($About, $Filter, $Max, $Length = 700) {
         "== $About"
         Get-WinEvent -FilterHashtable $Filter -MaxEvents $Max -ErrorAction SilentlyContinue | ForEach-Object {
@@ -231,7 +251,16 @@ Section '16-events.txt' 'New services, Defender events, suspicious PowerShell an
     }
     Events 'Services installed' @{ LogName = 'System'; Id = 7045 } 60
     Events 'Defender detections and settings changes' @{ LogName = 'Microsoft-Windows-Windows Defender/Operational'; Id = 1015, 1116, 1117, 1118, 1119, 5001, 5007, 5010, 5012, 5013 } 80
-    Events 'PowerShell flagged as suspicious' @{ LogName = 'Microsoft-Windows-PowerShell/Operational'; Id = 4104; Level = 3 } 30 3000
+    '== PowerShell flagged as suspicious'
+    foreach ($e in Get-WinEvent -FilterHashtable @{ LogName = 'Microsoft-Windows-PowerShell/Operational'; Id = 4104; Level = 3 } -MaxEvents 300 -ErrorAction SilentlyContinue) {
+        # The fifth property is the script's path, which Windows fills in.
+        if ("$($e.Properties[4].Value)".StartsWith("$PSScriptRoot\", 'OrdinalIgnoreCase')) { $mine++; continue }
+        if (++$shown -gt 30) { continue }
+        $m = $e.Message -replace '\s+', ' '
+        "$($e.TimeCreated.ToString('s')) [4104] $($m.Substring(0, [Math]::Min(3000, $m.Length)))"
+    }
+    if ($mine) { "($mine events from this kit's own scripts left out)" }
+    if ($shown -gt 30) { "($($shown - 30) more events not shown)" }
     Events 'Remote Desktop sessions' @{ LogName = 'Microsoft-Windows-TerminalServices-LocalSessionManager/Operational'; Id = 21, 25 } 30
     Events 'Accounts created or added to a group' @{ LogName = 'Security'; Id = 4720, 4732 } 30
     Events 'Security log cleared' @{ LogName = 'Security'; Id = 1102 } 10
@@ -294,7 +323,8 @@ Section '21-shortcuts.txt' 'Startup shortcuts, and shortcuts that pass arguments
     $sh = New-Object -ComObject WScript.Shell
     $dirs = @("$env:ProgramData\Microsoft\Windows\Start Menu", "$env:SystemDrive\Users\Public\Desktop")
     $dirs += UserDirs | ForEach-Object { "$($_.FullName)\Desktop"; "$($_.FullName)\OneDrive\Desktop"; "$($_.FullName)\Downloads"; "$($_.FullName)\AppData\Roaming\Microsoft\Windows\Start Menu"; "$($_.FullName)\AppData\Roaming\Microsoft\Internet Explorer\Quick Launch" }
-    Get-ChildItem $dirs -Recurse -Filter *.lnk -Force -ErrorAction SilentlyContinue | ForEach-Object {
+    Find-Files $dirs '.lnk' 30 | ForEach-Object {
+        if ($_ -isnot [IO.FileInfo]) { $_; return }
         $l = $sh.CreateShortcut($_.FullName)   # opens the file for reading; nothing is saved
         if ($_.FullName -match '\\Startup\\' -or ($l.Arguments -and $l.TargetPath -match "chrome|msedge|brave|firefox|opera|\\($ScriptHosts)")) { "$($_.FullName) -> $($l.TargetPath) $($l.Arguments)" }
     }

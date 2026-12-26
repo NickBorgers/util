@@ -35,8 +35,9 @@ installer puts the kit in `C:\Program Files\pc-triage` and starts it.
 ## Status reports
 
 The installer, collector and agent post one JSON line per step to `<site>/report`: the step,
-the result, timings, and error text. They send no evidence files and no findings, but error
-text can contain a file path. A web server that logs the request body is enough to receive
+the result, timings, and error text. Pi's final answers are posted too, so the findings reach
+your log. No evidence files are sent, but an answer or an error can quote names, paths and
+commands from the PC. A web server that logs the request body is enough to receive
 them. With a plain static server the posts fail and nothing else changes.
 
 ## Safety

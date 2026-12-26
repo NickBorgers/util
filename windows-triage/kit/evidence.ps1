@@ -27,6 +27,28 @@ function Render($Items) {
     , $lines.ToArray()
 }
 
+# Lists files with these extensions, and stops after a time limit. Much faster than
+# Get-ChildItem -Recurse -Include. Does not follow links, so it cannot loop.
+function Find-Files([string[]]$Roots, [string[]]$Extensions, [int]$Seconds) {
+    $clock = [Diagnostics.Stopwatch]::StartNew()
+    $want = New-Object System.Collections.Generic.HashSet[string]([StringComparer]::OrdinalIgnoreCase)
+    foreach ($e in $Extensions) { [void]$want.Add($e) }
+    $todo = New-Object System.Collections.Generic.Queue[IO.DirectoryInfo]
+    foreach ($r in $Roots) { if ($r -and [IO.Directory]::Exists($r)) { $todo.Enqueue([IO.DirectoryInfo]$r) } }
+    $unread = 0
+    while ($todo.Count) {
+        if ($clock.Elapsed.TotalSeconds -ge $Seconds) { Write-Error "Time limit of $Seconds s: at least $($todo.Count) folders were not searched. Next was $($todo.Peek().FullName)"; break }
+        try { $entries = $todo.Dequeue().GetFileSystemInfos() } catch { $unread++; continue }
+        foreach ($e in $entries) {
+            if ($e -is [IO.DirectoryInfo]) {
+                # OneDrive folders also carry the ReparsePoint mark, but have no LinkType.
+                if (-not ($e.Attributes -band [IO.FileAttributes]::ReparsePoint) -or -not $e.LinkType) { $todo.Enqueue($e) }
+            } elseif ($want.Contains($e.Extension)) { $e }
+        }
+    }
+    if ($unread) { "($unread folders could not be read)" }
+}
+
 $ScriptHosts = 'powershell|pwsh|cmd|mshta|wscript|cscript|rundll32|regsvr32|msiexec|curl|certutil|bitsadmin|msbuild|installutil|python|node|wmic|conhost|autoit'
 
 # Each returns a grouping key for a line, or nothing when the line must always be shown.
