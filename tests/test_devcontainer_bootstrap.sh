@@ -378,16 +378,29 @@ OUT="$(HAVE_MOUNTS=/util CP_ERR="disk on fire" run dcr "$SANDBOX/proj")"
 check "a failed copy stops dcr" "$(not_called "--remove-existing-container")"
 check "and says why" "$(contains "$OUT" "disk on fire")"
 : >"$CALLS"
+# An unreadable folder in the copy: find reports it, and dcr must not go on.
+cat >"$SANDBOX/bin/find" <<'STUB'
+#!/bin/bash
+case "$1" in */rescue.*) /usr/bin/find "$@"; exit 1 ;; esac
+exec /usr/bin/find "$@"
+STUB
+chmod +x "$SANDBOX/bin/find"
+HAVE_MOUNTS=/util run dcr "$SANDBOX/proj" >/dev/null
+check "a partial listing stops dcr" "$(not_called "--remove-existing-container")"
+rm -rf "$SANDBOX/bin/find" "$HOME/.claude-devcontainer/$KEY"/rescue.*
+: >"$CALLS"
 HAVE_MOUNTS=/util CP_ERR="Could not find the file /x in container" run dcr "$SANDBOX/proj" >/dev/null
 check "a container without sessions is no failure" "$(called "--remove-existing-container")"
 : >"$CALLS"
-HAVE_MOUNTS=/util run dcr "$SANDBOX/proj" >/dev/null
+HAVE_MOUNTS="/util /home/vscode/.claude/projects/$KEY" run dcr "$SANDBOX/proj" >/dev/null
 check "saves a container-only session" "$(eq "$(cat "$STORE/$A/sub/a.jsonl" 2>/dev/null)" a)"
 check "updates an older host copy" "$(eq "$(cat "$HOME/.claude/projects/$B/grown.jsonl")" longer)"
 check "never overwrites a newer host copy" "$(eq "$(cat "$HOME/.claude/projects/$B/kept.jsonl")" host)"
 check "skips the project folder, which is mounted already" "$([ ! -e "$STORE/$KEY/main.jsonl" ] && echo 1 || echo 0)"
 check "saves before the container is removed" \
     "$([ "$(grep -n '^docker cp' "$CALLS" | head -1 | cut -d: -f1)" -lt "$(grep -n -- '--remove-existing-container' "$CALLS" | cut -d: -f1)" ] && echo 1 || echo 0)"
+HAVE_MOUNTS=/util run dcr "$SANDBOX/proj" >/dev/null
+check "saves the project folder too when it was not mounted" "$(eq "$(cat "$HOME/.claude/projects/$KEY/main.jsonl" 2>/dev/null)" main)"
 check "leaves no temporary copy" "$(eq "$(find "$HOME/.claude-devcontainer/$KEY" -name 'rescue.*' | wc -l | tr -d ' ')" 0)"
 : >"$CALLS"
 HAVE_MOUNTS="/util /home/vscode/.claude/projects" run dcr "$SANDBOX/proj" >/dev/null

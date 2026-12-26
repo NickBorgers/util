@@ -276,7 +276,8 @@ function _link_worktree_sessions() {
 # that dcr stops instead of deleting them. Files the host has a newer copy of
 # are left alone.
 function _rescue_container_sessions() {
-	local workspace="$1" abs key store projects cid cids tmp dir dest file err
+	local workspace="$1" abs key store projects cid cids tmp dir dest file err mounts
+	local -a skip
 	[ "${UTIL_SHARE_MEMORY:-rw}" != none ] && [ "${UTIL_SHARE_SESSIONS:-rw}" != none ] || return 0
 	_devcontainer_isolated "$workspace" && return 0
 	command -v docker &>/dev/null || return 0
@@ -284,16 +285,21 @@ function _rescue_container_sessions() {
 	key="$(_claude_project_key "$workspace")" || return 0
 	store="$(_claude_session_store "$key")"
 	projects="/home/$UTIL_DEVCONTAINER_USER/.claude/projects"
-	cids="$(docker ps -aq --filter "label=devcontainer.local_folder=$abs" 2>/dev/null)"
+	cids="$(docker ps -aq --filter "label=devcontainer.local_folder=$abs")" || return 1
 	while IFS= read -r cid; do
 		[ -n "$cid" ] || continue
-		docker inspect -f '{{range .Mounts}}{{.Destination}}{{"\n"}}{{end}}' "$cid" 2>/dev/null \
-			| grep -qxF -- "$projects" && continue
+		mounts="$(docker inspect -f '{{range .Mounts}}{{.Destination}}{{"\n"}}{{end}}' "$cid")" || return 1
+		grep -qxF -- "$projects" <<<"$mounts" && continue
+		# The project's own folder is on the host already, unless this container
+		# was made without that mount too.
+		skip=()
+		grep -qxF -- "$projects/$key" <<<"$mounts" \
+			&& skip=(--exclude "projects/$key" --exclude "projects/$key/*")
 		# Stopped first, so no session is still being written while it is copied.
 		docker stop "$cid" >/dev/null || return 1
 		mkdir -p "$store" && tmp="$(mktemp -d "${store%/*}/rescue.XXXXXX")" || return 1
 		if ! (set -o pipefail; docker cp "$cid:$projects" - 2>"$tmp/err" \
-			| tar -xf - -C "$tmp" --exclude "projects/$key" --exclude "projects/$key/*"); then
+			| tar -xf - -C "$tmp" ${skip[@]+"${skip[@]}"}); then
 			err="$(cat "$tmp/err")"
 			rm -rf "$tmp"
 			case "$err" in *"Could not find the file"*|*"No such container:path"*) continue ;; esac
@@ -301,21 +307,31 @@ function _rescue_container_sessions() {
 			echo "  dcs starts it again. To discard those sessions: docker rm -f $cid" >&2
 			return 1
 		fi
+		# Listed to a file first: a failed find must stop dcr, and a pipe or
+		# process substitution would hide it.
+		if ! find "$tmp/projects" -type f >"$tmp/files" \
+			|| ! find "$tmp/projects" -mindepth 1 -maxdepth 1 -type d >"$tmp/dirs"; then
+			echo "Could not list the sessions of container $cid; not recreating it. The copies are in $tmp" >&2
+			return 1
+		fi
 		while IFS= read -r dir; do
-			dest="$HOME/.claude/projects/${dir##*/}"
-			case "${dir##*/}" in "$key--claude-worktrees-"*) ;; *) dest="" ;; esac
-			[ -n "$dest" ] && [ -d "$dest" ] || dest="$store/${dir##*/}"
+			dest="$store/${dir##*/}"
+			case "${dir##*/}" in
+				"$key") dest="$HOME/.claude/projects/$key" ;;
+				"$key--claude-worktrees-"*)
+					[ -d "$HOME/.claude/projects/${dir##*/}" ] && dest="$HOME/.claude/projects/${dir##*/}" ;;
+			esac
 			while IFS= read -r file; do
-				file="${file#"$dir"/}"
+				case "$file" in "$dir"/*) file="${file#"$dir"/}" ;; *) continue ;; esac
 				[ -e "$dest/$file" ] && [ ! "$dir/$file" -nt "$dest/$file" ] && continue
 				if ! { mkdir -p "$(dirname "$dest/$file")" && cp -p "$dir/$file" "$dest/$file"; }; then
 					echo "Could not save Claude sessions to $dest; not recreating the container." >&2
 					echo "  The copies are in $tmp" >&2
 					return 1
 				fi
-			done < <(find "$dir" -type f)
+			done <"$tmp/files"
 			echo "Saved Claude sessions from the old container: ${dir##*/}" >&2
-		done < <(find "$tmp/projects" -mindepth 1 -maxdepth 1 -type d 2>/dev/null)
+		done <"$tmp/dirs"
 		rm -rf "$tmp"
 	done <<<"$cids"
 }
