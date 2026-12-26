@@ -327,6 +327,97 @@ check "still mounts the memory" "$(called "target=/home/vscode/.claude/projects/
 check "no sessions mount" "$(eq "$(arg "type=bind,source=$HOME/.claude/projects/$KEY,target=/home/vscode/.claude/projects/$KEY")" 0)"
 teardown
 
+echo "== worktree sessions are kept on the host =="
+setup
+seed_credentials
+mkdir -p "$SANDBOX/proj"
+KEY="$(printf '%s' "$(cd "$SANDBOX/proj" && pwd -P)" | sed 's/[^A-Za-z0-9]/-/g')"
+STORE="$HOME/.claude-devcontainer/$KEY/projects"
+OLD="$KEY--claude-worktrees-old"; NEW="$KEY--claude-worktrees-new"
+mkdir -p "$HOME/.claude/projects/$OLD" "$HOME/.claude/projects/$KEY-sibling" "$STORE/$NEW" "$STORE/-tmp-x"
+run dcr "$SANDBOX/proj" >/dev/null
+check "mounts the project's session store as the parent" "$(arg "type=bind,source=$STORE,target=/home/vscode/.claude/projects")"
+check "parent mount comes before the ones inside it" \
+    "$(eq "$(grep -F "target=/home/vscode/.claude/projects" "$CALLS" | head -1)" "type=bind,source=$STORE,target=/home/vscode/.claude/projects")"
+check "mounts a worktree folder the host already has" "$(arg "type=bind,source=$HOME/.claude/projects/$OLD,target=/home/vscode/.claude/projects/$OLD")"
+check "creates the mount points itself" "$([ -d "$STORE/$OLD" ] && [ -d "$STORE/$KEY" ] && echo 1 || echo 0)"
+check "links a stored worktree folder into the host's projects" "$(eq "$(readlink "$HOME/.claude/projects/$NEW")" "$STORE/$NEW")"
+check "leaves the host's own folder alone" "$([ ! -L "$HOME/.claude/projects/$OLD" ] && echo 1 || echo 0)"
+check "links only worktrees" "$([ ! -e "$HOME/.claude/projects/-tmp-x" ] && echo 1 || echo 0)"
+check "does not share a project whose name merely starts the same" "$(not_called "$KEY-sibling")"
+: >"$CALLS"
+run dcr "$SANDBOX/proj" >/dev/null
+check "a linked folder is not mounted again" "$(not_called "$NEW")"
+echo s >"$STORE/$OLD/stored.jsonl"
+run dcr "$SANDBOX/proj" >/dev/null
+check "stored sessions a host folder would hide are copied into it" "$(eq "$(cat "$HOME/.claude/projects/$OLD/stored.jsonl" 2>/dev/null)" s)"
+teardown
+
+echo "== dcr saves sessions that exist only in the old container =="
+setup
+seed_credentials
+mkdir -p "$SANDBOX/proj"
+KEY="$(printf '%s' "$(cd "$SANDBOX/proj" && pwd -P)" | sed 's/[^A-Za-z0-9]/-/g')"
+STORE="$HOME/.claude-devcontainer/$KEY/projects"
+A="$KEY--claude-worktrees-a"; B="$KEY--claude-worktrees-b"
+C="$SANDBOX/ctr/projects"
+mkdir -p "$C/$A/sub" "$C/$B" "$C/$KEY/memory" "$HOME/.claude/projects/$B"
+echo mem >"$C/$KEY/memory/m.md"
+echo a >"$C/$A/sub/a.jsonl"; echo main >"$C/$KEY/main.jsonl"
+echo longer >"$C/$B/grown.jsonl"; echo short >"$HOME/.claude/projects/$B/grown.jsonl"
+echo stale >"$C/$B/kept.jsonl"; echo host >"$HOME/.claude/projects/$B/kept.jsonl"
+touch -t 202001010000 "$HOME/.claude/projects/$B/grown.jsonl" "$C/$B/kept.jsonl"
+cat >"$SANDBOX/bin/docker" <<'STUB'
+#!/bin/bash
+echo "docker $*" >>"$CALLS"
+case "${1:-}" in
+    ps) echo abc123 ;;
+    inspect) case "$*" in *config_file*) echo "${MADE_BY:-}" ;; *) printf '%s\n' $HAVE_MOUNTS ;; esac ;;
+    cp) [ -n "${CP_ERR:-}" ] && { echo "$CP_ERR" >&2; exit 1; }
+        tar -C "$SANDBOX/ctr" -cf - projects ;;
+esac
+STUB
+chmod +x "$SANDBOX/bin/docker"
+OUT="$(HAVE_MOUNTS=/util CP_ERR="disk on fire" run dcr "$SANDBOX/proj")"
+check "a failed copy stops dcr" "$(not_called "--remove-existing-container")"
+check "and says why" "$(contains "$OUT" "disk on fire")"
+: >"$CALLS"
+# An unreadable folder in the copy: find reports it, and dcr must not go on.
+cat >"$SANDBOX/bin/find" <<'STUB'
+#!/bin/bash
+case "$1" in */rescue.*) /usr/bin/find "$@"; exit 1 ;; esac
+exec /usr/bin/find "$@"
+STUB
+chmod +x "$SANDBOX/bin/find"
+HAVE_MOUNTS=/util run dcr "$SANDBOX/proj" >/dev/null
+check "a partial listing stops dcr" "$(not_called "--remove-existing-container")"
+rm -rf "$SANDBOX/bin/find" "$HOME/.claude-devcontainer/$KEY"/rescue.*
+: >"$CALLS"
+HAVE_MOUNTS=/util CP_ERR="Could not find the file /x in container" run dcr "$SANDBOX/proj" >/dev/null
+check "a container without sessions is no failure" "$(called "--remove-existing-container")"
+: >"$CALLS"
+HAVE_MOUNTS="/util /home/vscode/.claude/projects/$KEY" run dcr "$SANDBOX/proj" >/dev/null
+check "saves a container-only session" "$(eq "$(cat "$STORE/$A/sub/a.jsonl" 2>/dev/null)" a)"
+check "updates an older host copy" "$(eq "$(cat "$HOME/.claude/projects/$B/grown.jsonl")" longer)"
+check "never overwrites a newer host copy" "$(eq "$(cat "$HOME/.claude/projects/$B/kept.jsonl")" host)"
+check "skips the project folder, which is mounted already" "$([ ! -e "$STORE/$KEY/main.jsonl" ] && echo 1 || echo 0)"
+check "saves before the container is removed" \
+    "$([ "$(grep -n '^docker cp' "$CALLS" | head -1 | cut -d: -f1)" -lt "$(grep -n -- '--remove-existing-container' "$CALLS" | cut -d: -f1)" ] && echo 1 || echo 0)"
+HAVE_MOUNTS=/util UTIL_SHARE_MEMORY=ro run dcr "$SANDBOX/proj" >/dev/null
+check "read-only memory is not written by the copy" "$([ -e "$HOME/.claude/projects/$KEY/memory/m.md" ] && echo 0 || echo 1)"
+HAVE_MOUNTS=/util run dcr "$SANDBOX/proj" >/dev/null
+check "saves the project folder too when it was not mounted" "$(eq "$(cat "$HOME/.claude/projects/$KEY/main.jsonl" 2>/dev/null)" main)"
+: >"$CALLS"
+HAVE_MOUNTS=/util MADE_BY="$SANDBOX/proj/.devcontainer/other/devcontainer.json" run dcr "$SANDBOX/proj" >/dev/null
+check "leaves another configuration's container alone" "$(not_called "docker stop")"
+HAVE_MOUNTS=/util MADE_BY="$SANDBOX/proj/.devcontainer.json" run dcr "$SANDBOX/proj" >/dev/null
+check "copies from the default configuration's container" "$(called "docker stop")"
+check "leaves no temporary copy" "$(eq "$(find "$HOME/.claude-devcontainer/$KEY" -name 'rescue.*' | wc -l | tr -d ' ')" 0)"
+: >"$CALLS"
+HAVE_MOUNTS="/util /home/vscode/.claude/projects" run dcr "$SANDBOX/proj" >/dev/null
+check "nothing to save once the store is mounted" "$(not_called "docker cp")"
+teardown
+
 echo "== a project Claude has not run in still shares sessions, without memory =="
 setup
 seed_credentials
@@ -361,7 +452,7 @@ check "does not name a mount it has" "$(not_called_out "$OUT" "created without: 
 check "says to run dcr" "$(contains "$OUT" "Run dcr to recreate it")"
 check "still brings the container up" "$(called "up")"
 : >"$CALLS"
-ALL="$(printf '%s ' /util /run/util/codex-auth.json /host-claude.json /home/vscode/.claude/.credentials.json /home/vscode/.codex /home/vscode/.config/gh /host-claude-config/CLAUDE.md /host-claude-config/agents /host-claude-config/skills/synced "/home/vscode/.claude/projects/$KEY" "/home/vscode/.claude/projects/$KEY/memory")"
+ALL="$(printf '%s ' /util /run/util/codex-auth.json /host-claude.json /home/vscode/.claude/.credentials.json /home/vscode/.codex /home/vscode/.config/gh /host-claude-config/CLAUDE.md /host-claude-config/agents /host-claude-config/skills/synced /home/vscode/.claude/projects "/home/vscode/.claude/projects/$KEY" "/home/vscode/.claude/projects/$KEY/memory")"
 OUT="$(HAVE_MOUNTS="$ALL" run dcs "$SANDBOX/proj")"
 check "silent when nothing is missing" "$(not_called_out "$OUT" "created without")"
 teardown
