@@ -348,6 +348,9 @@ check "does not share a project whose name merely starts the same" "$(not_called
 : >"$CALLS"
 run dcr "$SANDBOX/proj" >/dev/null
 check "a linked folder is not mounted again" "$(not_called "$NEW")"
+echo s >"$STORE/$OLD/stored.jsonl"
+run dcr "$SANDBOX/proj" >/dev/null
+check "stored sessions a host folder would hide are copied into it" "$(eq "$(cat "$HOME/.claude/projects/$OLD/stored.jsonl" 2>/dev/null)" s)"
 teardown
 
 echo "== dcr saves sessions that exist only in the old container =="
@@ -358,7 +361,8 @@ KEY="$(printf '%s' "$(cd "$SANDBOX/proj" && pwd -P)" | sed 's/[^A-Za-z0-9]/-/g')
 STORE="$HOME/.claude-devcontainer/$KEY/projects"
 A="$KEY--claude-worktrees-a"; B="$KEY--claude-worktrees-b"
 C="$SANDBOX/ctr/projects"
-mkdir -p "$C/$A/sub" "$C/$B" "$C/$KEY" "$HOME/.claude/projects/$B"
+mkdir -p "$C/$A/sub" "$C/$B" "$C/$KEY/memory" "$HOME/.claude/projects/$B"
+echo mem >"$C/$KEY/memory/m.md"
 echo a >"$C/$A/sub/a.jsonl"; echo main >"$C/$KEY/main.jsonl"
 echo longer >"$C/$B/grown.jsonl"; echo short >"$HOME/.claude/projects/$B/grown.jsonl"
 echo stale >"$C/$B/kept.jsonl"; echo host >"$HOME/.claude/projects/$B/kept.jsonl"
@@ -368,7 +372,7 @@ cat >"$SANDBOX/bin/docker" <<'STUB'
 echo "docker $*" >>"$CALLS"
 case "${1:-}" in
     ps) echo abc123 ;;
-    inspect) printf '%s\n' $HAVE_MOUNTS ;;
+    inspect) case "$*" in *config_file*) echo "${MADE_BY:-}" ;; *) printf '%s\n' $HAVE_MOUNTS ;; esac ;;
     cp) [ -n "${CP_ERR:-}" ] && { echo "$CP_ERR" >&2; exit 1; }
         tar -C "$SANDBOX/ctr" -cf - projects ;;
 esac
@@ -399,8 +403,15 @@ check "never overwrites a newer host copy" "$(eq "$(cat "$HOME/.claude/projects/
 check "skips the project folder, which is mounted already" "$([ ! -e "$STORE/$KEY/main.jsonl" ] && echo 1 || echo 0)"
 check "saves before the container is removed" \
     "$([ "$(grep -n '^docker cp' "$CALLS" | head -1 | cut -d: -f1)" -lt "$(grep -n -- '--remove-existing-container' "$CALLS" | cut -d: -f1)" ] && echo 1 || echo 0)"
+HAVE_MOUNTS=/util UTIL_SHARE_MEMORY=ro run dcr "$SANDBOX/proj" >/dev/null
+check "read-only memory is not written by the copy" "$([ -e "$HOME/.claude/projects/$KEY/memory/m.md" ] && echo 0 || echo 1)"
 HAVE_MOUNTS=/util run dcr "$SANDBOX/proj" >/dev/null
 check "saves the project folder too when it was not mounted" "$(eq "$(cat "$HOME/.claude/projects/$KEY/main.jsonl" 2>/dev/null)" main)"
+: >"$CALLS"
+HAVE_MOUNTS=/util MADE_BY="$SANDBOX/proj/.devcontainer/other/devcontainer.json" run dcr "$SANDBOX/proj" >/dev/null
+check "leaves another configuration's container alone" "$(not_called "docker stop")"
+HAVE_MOUNTS=/util MADE_BY="$SANDBOX/proj/.devcontainer.json" run dcr "$SANDBOX/proj" >/dev/null
+check "copies from the default configuration's container" "$(called "docker stop")"
 check "leaves no temporary copy" "$(eq "$(find "$HOME/.claude-devcontainer/$KEY" -name 'rescue.*' | wc -l | tr -d ' ')" 0)"
 : >"$CALLS"
 HAVE_MOUNTS="/util /home/vscode/.claude/projects" run dcr "$SANDBOX/proj" >/dev/null

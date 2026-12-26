@@ -261,13 +261,37 @@ function _claude_session_store() {
 	printf '%s' "$HOME/.claude-devcontainer/$1/projects"
 }
 
-# Link the worktree session folders in a project's store into the host's
-# ~/.claude/projects. Never touches a folder the host already has.
+# Copy the files under $1 into $2, except where $2 has one at least as new. $3,
+# if set, is a subfolder to leave out. Fails if anything could not be copied.
+function _merge_sessions() {
+	local src="$1" dest="$2" omit="${3:-}" list file rc=0
+	list="$(mktemp)" || return 1
+	# Listed to a file first: a pipe would hide a failed find.
+	find "$src" -type f >"$list" || rc=1
+	while IFS= read -r file; do
+		file="${file#"$src"/}"
+		[ -n "$omit" ] && [ "${file#"$omit"/}" != "$file" ] && continue
+		[ -e "$dest/$file" ] && [ ! "$src/$file" -nt "$dest/$file" ] && continue
+		mkdir -p "$(dirname "$dest/$file")" && cp -p "$src/$file" "$dest/$file" || rc=1
+	done <"$list"
+	rm -f "$list"
+	return $rc
+}
+
+# Show the host the worktree sessions in a project's store: link each folder into
+# ~/.claude/projects. Where the host has a folder of its own, that one is mounted
+# over the store's, so copy the store's sessions into it.
 function _link_worktree_sessions() {
 	local dir host
 	while IFS= read -r dir; do
 		host="$HOME/.claude/projects/${dir##*/}"
-		[ -e "$host" ] || [ -L "$host" ] || ln -s "$dir" "$host"
+		if [ -L "$host" ]; then
+			continue
+		elif [ -d "$host" ]; then
+			_merge_sessions "$dir" "$host" || echo "Some sessions in $dir could not be copied to $host." >&2
+		elif [ ! -e "$host" ]; then
+			ln -s "$dir" "$host"
+		fi
 	done < <(find "$(_claude_session_store "$1")" -mindepth 1 -maxdepth 1 -type d -name "$1--claude-worktrees-*" 2>/dev/null)
 }
 
@@ -276,7 +300,7 @@ function _link_worktree_sessions() {
 # that dcr stops instead of deleting them. Files the host has a newer copy of
 # are left alone.
 function _rescue_container_sessions() {
-	local workspace="$1" abs key store projects cid cids tmp dir dest file err mounts
+	local workspace="$1" abs key store projects cid cids tmp dir dest err mounts config made omit
 	local -a skip
 	[ "${UTIL_SHARE_MEMORY:-rw}" != none ] && [ "${UTIL_SHARE_SESSIONS:-rw}" != none ] || return 0
 	_devcontainer_isolated "$workspace" && return 0
@@ -286,8 +310,14 @@ function _rescue_container_sessions() {
 	store="$(_claude_session_store "$key")"
 	projects="/home/$UTIL_DEVCONTAINER_USER/.claude/projects"
 	cids="$(docker ps -aq --filter "label=devcontainer.local_folder=$abs")" || return 1
+	config="$abs/.devcontainer/devcontainer.json"
+	[ -f "$config" ] || config="$abs/.devcontainer.json"
 	while IFS= read -r cid; do
 		[ -n "$cid" ] || continue
+		# One checkout can have several configurations, each with its own
+		# container. dcr replaces only the default one's.
+		made="$(docker inspect -f '{{index .Config.Labels "devcontainer.config_file"}}' "$cid")" || return 1
+		case "$made" in "$config") ;; "$abs"/*) continue ;; esac
 		mounts="$(docker inspect -f '{{range .Mounts}}{{.Destination}}{{"\n"}}{{end}}' "$cid")" || return 1
 		grep -qxF -- "$projects" <<<"$mounts" && continue
 		# The project's own folder is on the host already, unless this container
@@ -307,29 +337,25 @@ function _rescue_container_sessions() {
 			echo "  dcs starts it again. To discard those sessions: docker rm -f $cid" >&2
 			return 1
 		fi
-		# Listed to a file first: a failed find must stop dcr, and a pipe or
-		# process substitution would hide it.
-		if ! find "$tmp/projects" -type f >"$tmp/files" \
-			|| ! find "$tmp/projects" -mindepth 1 -maxdepth 1 -type d >"$tmp/dirs"; then
+		if ! find "$tmp/projects" -mindepth 1 -maxdepth 1 -type d >"$tmp/dirs"; then
 			echo "Could not list the sessions of container $cid; not recreating it. The copies are in $tmp" >&2
 			return 1
 		fi
 		while IFS= read -r dir; do
 			dest="$store/${dir##*/}"
+			omit=""
 			case "${dir##*/}" in
-				"$key") dest="$HOME/.claude/projects/$key" ;;
+				"$key")
+					dest="$HOME/.claude/projects/$key"
+					[ "${UTIL_SHARE_MEMORY:-rw}" = ro ] && omit=memory ;;
 				"$key--claude-worktrees-"*)
 					[ -d "$HOME/.claude/projects/${dir##*/}" ] && dest="$HOME/.claude/projects/${dir##*/}" ;;
 			esac
-			while IFS= read -r file; do
-				case "$file" in "$dir"/*) file="${file#"$dir"/}" ;; *) continue ;; esac
-				[ -e "$dest/$file" ] && [ ! "$dir/$file" -nt "$dest/$file" ] && continue
-				if ! { mkdir -p "$(dirname "$dest/$file")" && cp -p "$dir/$file" "$dest/$file"; }; then
-					echo "Could not save Claude sessions to $dest; not recreating the container." >&2
-					echo "  The copies are in $tmp" >&2
-					return 1
-				fi
-			done <"$tmp/files"
+			if ! _merge_sessions "$dir" "$dest" "$omit"; then
+				echo "Could not save Claude sessions to $dest; not recreating the container." >&2
+				echo "  The copies are in $tmp" >&2
+				return 1
+			fi
 			echo "Saved Claude sessions from the old container: ${dir##*/}" >&2
 		done <"$tmp/dirs"
 		rm -rf "$tmp"
