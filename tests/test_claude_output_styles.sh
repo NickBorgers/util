@@ -96,6 +96,27 @@ check "the user's file is left in place, not linked" "$(eq "$(cat "$HOME/.claude
 check "says so" "$(contains "$OUT" "Skipping One.md")"
 teardown
 
+echo "== a styles folder linked to a read-only host mount is made local =="
+setup
+host="$SANDBOX/hoststyles"
+mkdir -p "$HOME/.claude" "$host"
+echo "repo copy" >"$SANDBOX/src/One.md"
+echo "host's own style" >"$host/Mine.md"
+ln -s /nonexistent/util/One.md "$host/One.md"
+ln -s "$host" "$HOME/.claude/output-styles"
+chmod 555 "$host"
+if [ -w "$host" ]; then
+    echo "  skip - running as root, cannot make a folder read-only"
+else
+    OUT="$(run_helper "$SANDBOX/src")"
+    check "output-styles is a real folder" "$([ -L "$HOME/.claude/output-styles" ] && echo 0 || echo 1)"
+    check "repo copy is linked" "$(is_symlink_to "$HOME/.claude/output-styles/One.md" "$SANDBOX/src/One.md")"
+    check "host style that resolves is kept" "$(eq "$(cat "$HOME/.claude/output-styles/Mine.md")" "host's own style")"
+    check "host folder is untouched" "$(is_symlink_to "$host/One.md" /nonexistent/util/One.md)"
+fi
+chmod 755 "$host"
+teardown
+
 echo "== no source directory is a silent no-op =="
 setup
 OUT="$(run_helper "$SANDBOX/does-not-exist")"
