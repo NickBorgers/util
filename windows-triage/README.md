@@ -37,7 +37,10 @@ installer puts the kit in `C:\Program Files\pc-triage` and starts it.
 The installer, collector and agent post one JSON line per step to `<site>/report`: the step,
 the result, timings, and error text. Pi's final answers are posted too, so the findings reach
 your log. No evidence files are sent, but an answer or an error can quote names, paths and
-commands from the PC. A web server that logs the request body is enough to receive
+commands from the PC.
+
+Passwords and tokens are replaced with `[hidden]` in the evidence and again in what is posted.
+The patterns are in `kit/secrets.json`. They can miss some, so treat the log as sensitive. A web server that logs the request body is enough to receive
 them. With a plain static server the posts fail and nothing else changes.
 
 ## Safety

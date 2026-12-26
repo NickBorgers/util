@@ -1,7 +1,7 @@
 # Turns collected objects into evidence files, and flags what to look at first.
 # Each section is written twice: complete in evidence\full, and filtered in evidence.
 # Filtering only groups repeats and cuts long lines, and it says so wherever it does.
-# Flag rules always run on the complete text. Keep this file ASCII, for PowerShell 5.1.
+# Passwords and tokens are hidden in both. Flag rules run on the text before that. Keep this file ASCII, for PowerShell 5.1.
 
 $MaxLine = 500
 
@@ -75,6 +75,22 @@ $GroupKeys = @{
         param($l)
         if ($l -match '^\S+ \[(?<i>\d+)\] (?<t>.*)$' -and $Matches.i -in '5007', '21', '25') { "$($Matches.i)|" + ($Matches.t -replace '\d+', '#') }
     }
+}
+
+# The patterns in secrets.json are shared with agent/extensions/report.ts. Group k stays, s is hidden.
+# In Windows PowerShell 5.1 ConvertFrom-Json emits an array as one object, so unroll it.
+$SecretPatterns = @(foreach ($p in (Get-Content -LiteralPath (Join-Path $PSScriptRoot 'secrets.json') -Raw | ConvertFrom-Json)) { foreach ($q in $p) { New-Object regex($q, 'IgnoreCase') } })
+if (-not $SecretPatterns.Count) { throw 'secrets.json has no patterns' }
+
+function Hide-Secrets([string]$Text) {
+    foreach ($r in $SecretPatterns) {
+        $Text = $r.Replace($Text, [Text.RegularExpressions.MatchEvaluator] {
+                param($m)
+                # Malware could dress up a command as a password, so keep anything that looks like one.
+                if ($m.Groups['s'].Value -match $Fetch) { $m.Value } else { "$($m.Groups['k'].Value)[hidden]" }
+            })
+    }
+    $Text
 }
 
 function Compress-Evidence([string]$File, [string[]]$Lines) {
@@ -152,6 +168,7 @@ function Find-Flags($All, [string[]]$Own) {
                 # Remove only the kit's own text, so anything else on the line still counts.
                 $t = $l; foreach ($o in $Own) { $t = $t.Replace($o, '[this kit]') }
                 if ($t -match $pattern) {
+                    $l = Hide-Secrets $l
                     $s = if ($l.Length -gt 300) { "$($l.Substring(0, 200)) ... $($l.Substring($l.Length - 90))" } else { $l }
                     $hits.Add("  ${f}: $s")
                 }

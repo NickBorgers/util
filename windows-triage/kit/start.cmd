@@ -11,7 +11,7 @@ set "TRIAGE_RUN=manual"
 if exist "%KIT%run-id.txt" set /p TRIAGE_RUN=<"%KIT%run-id.txt"
 set "MODEL=%~1"
 if "%MODEL%"=="" set "MODEL=qwen4"
-if not exist "%KIT%evidence\00-flags.txt" "%PS%" -NoProfile -ExecutionPolicy Bypass -File "%KIT%collect.ps1"
+if not exist "%KIT%evidence\secrets-hidden.txt" "%PS%" -NoProfile -ExecutionPolicy Bypass -File "%KIT%collect.ps1"
 cd /d "%KIT%evidence" || (echo No evidence folder. & pause & exit /b 1)
 "%KIT%pi\pi.exe" --offline --no-approve --no-context-files --provider local --model %MODEL% "Check this PC for malware. Start with 00-index.txt, then 00-flags.txt."
 set "CODE=%ERRORLEVEL%"

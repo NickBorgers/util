@@ -23,13 +23,14 @@ function Section([string]$File, [string]$About, [scriptblock]$Body) {
     if ($problems.Count -and $status -eq 'ok') { $status = 'partial' }
     $lines = Render $items
     if (-not $lines.Count) { $lines = @('(nothing found)') }
+    $all[$File] = $lines   # in memory only: the flag rules need the real text
+    $lines = @($lines | ForEach-Object { Hide-Secrets $_ })
     $short = Compress-Evidence $File $lines
-    $all[$File] = $lines
     [IO.File]::WriteAllLines((Join-Path $full $File), [string[]]$lines)
     [IO.File]::WriteAllLines((Join-Path $out $File), [string[]]$short)
     $note = if ($status -eq 'ok') { '' } else { " [$($status.ToUpper()): $($problems.Count) errors, so do not treat gaps as clean]" }
     $index.Add("$File - $About$note")
-    $first = ($problems | Select-Object -First 3 | ForEach-Object { "$_" }) -join ' | '
+    $first = ($problems | Select-Object -First 3 | ForEach-Object { Hide-Secrets "$_" }) -join ' | '
     & $report "collect-$File" $status "$($clock.ElapsedMilliseconds) ms, $(($lines | Measure-Object Length -Sum).Sum) chars, $(($short | Measure-Object Length -Sum).Sum) filtered, $($problems.Count) errors. $first"
 }
 
@@ -349,4 +350,6 @@ $intro = @(
     'Files here are filtered: repeats are grouped and long lines are cut. Complete copies are in the full folder.', '',
     '00-flags.txt - Leads found by automatic rules. Read this first.')
 [IO.File]::WriteAllLines((Join-Path $out '00-index.txt'), [string[]]($intro + $index))
+# start.cmd collects again when this is missing, which replaces evidence from before secrets were hidden.
+[IO.File]::WriteAllText((Join-Path $out 'secrets-hidden.txt'), 'Passwords and tokens that matched known patterns were replaced with [hidden]. Patterns can miss some.')
 Write-Host 'Done.'

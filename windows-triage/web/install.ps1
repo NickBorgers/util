@@ -62,7 +62,7 @@
         Expand-Archive -LiteralPath $zip -DestinationPath $dir -Force
         Remove-Item -LiteralPath $zip
         [IO.File]::WriteAllText("$dir\run-id.txt", $run)
-        if (Test-Path -LiteralPath "$dir\evidence\00-flags.txt") { Write-Host "Using the evidence already collected. To collect it again, delete $dir\evidence and run this again." }
+        if (Test-Path -LiteralPath "$dir\evidence\secrets-hidden.txt") { Write-Host "Using the evidence already collected. To collect it again, delete $dir\evidence and run this again." }
         Report 'install-done' 'ok' "$arch kit, models: $models"
     } catch {
         Report $step 'failed' "$_"
