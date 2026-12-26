@@ -366,7 +366,7 @@ echo mem >"$C/$KEY/memory/m.md"
 echo a >"$C/$A/sub/a.jsonl"; echo main >"$C/$KEY/main.jsonl"
 echo longer >"$C/$B/grown.jsonl"; echo short >"$HOME/.claude/projects/$B/grown.jsonl"
 echo stale >"$C/$B/kept.jsonl"; echo host >"$HOME/.claude/projects/$B/kept.jsonl"
-touch -d '2020-01-01' "$HOME/.claude/projects/$B/grown.jsonl" "$C/$B/kept.jsonl"
+touch -t 202001010000 "$HOME/.claude/projects/$B/grown.jsonl" "$C/$B/kept.jsonl"
 cat >"$SANDBOX/bin/docker" <<'STUB'
 #!/bin/bash
 echo "docker $*" >>"$CALLS"
